@@ -284,11 +284,15 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		rawURL = meta.URLPrivate
 	}
 
-	name := meta.Name
-	if name == "" {
-		name = filenameFromURL(rawURL)
+	// rawName is kept beside the sanitized one: sanitizing can change the
+	// extension (a file named ".html" loses its leading dot and with it the
+	// extension), and the extension is one of the things that says an HTML
+	// answer is the file itself, so either name saying HTML is enough.
+	rawName := meta.Name
+	if rawName == "" {
+		rawName = filenameFromURL(rawURL)
 	}
-	name = SanitizeFilename(name)
+	name := SanitizeFilename(rawName)
 
 	dir := req.Dir
 	madeDir := false
@@ -349,7 +353,27 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 		return DownloadResult{}, err
 	}
-	if IsLoginPage(fetched.ContentType, head, name, meta.Mimetype) {
+	// Either name saying HTML is enough: the reported one, or the sanitized one.
+	isLoginPage := func() bool {
+		return IsLoginPage(fetched.ContentType, head, rawName, meta.Mimetype) &&
+			IsLoginPage(fetched.ContentType, head, name, meta.Mimetype)
+	}
+	if meta.Mimetype == "" && isLoginPage() {
+		// Given only a URL, nothing yet says whether the attachment is HTML;
+		// an email Slack stores, for one, is text/html under a name with no
+		// extension. files.info knows, so it is asked before the answer is
+		// called a login page. If it cannot answer — no files:read, which is
+		// also when the login page comes back — the verdict stands.
+		if id := fileIDFromURL(rawURL); id != "" {
+			if info, err := downloader.FileInfo(ctx, id); err == nil {
+				meta.Mimetype = info.Mimetype
+				if info.Name != "" {
+					rawName = info.Name
+				}
+			}
+		}
+	}
+	if isLoginPage() {
 		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
 	}
 
@@ -552,4 +576,27 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 		return FetchedFile{}, fmt.Errorf("%w: over %d bytes", errTooLarge, limit)
 	}
 	return FetchedFile{ContentType: resp.Header.Get("Content-Type"), Size: n}, nil
+}
+
+// fileIDFromURL takes the file ID out of a url_private, whose path names the
+// team and the file together: /files-pri/T0TEAM-F0FILE/name. It returns ""
+// for a path of any other shape.
+func fileIDFromURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(parts) < 2 || parts[0] != "files-pri" {
+		return ""
+	}
+	i := strings.LastIndexByte(parts[1], '-')
+	if i < 0 {
+		return ""
+	}
+	id := parts[1][i+1:]
+	if len(id) < 2 || id[0] != 'F' {
+		return ""
+	}
+	return id
 }

@@ -614,3 +614,111 @@ func TestPublishNeverReplacesAFileThatIsThere(t *testing.T) {
 		}
 	}
 }
+
+const receiptHTML = "<!DOCTYPE html><html><body>Receipt #1234</body></html>"
+
+// A real HTML attachment — an emailed receipt, say — comes back as text/html
+// just as the login page does. What tells them apart is what Slack says the
+// file is: its mimetype, or its name.
+func TestDownloadSavesARealHTMLAttachment(t *testing.T) {
+	const htmlURL = "https://files.slack.com/files-pri/T0TEAM-F0HTML/receipt.html"
+	const emailURL = "https://files.slack.com/files-pri/T0TEAM-F0MAIL/your_receipt"
+	cases := map[string]struct {
+		req   DownloadRequest
+		infos map[string]File
+		url   string
+		want  string
+	}{
+		"by file_id with mimetype text/html": {
+			req:   DownloadRequest{FileID: "F0MAIL"},
+			infos: map[string]File{"F0MAIL": {Name: "Your receipt", Mimetype: "text/html", URLPrivate: emailURL}},
+			url:   emailURL,
+			want:  "Your receipt",
+		},
+		"by url ending in .html": {
+			req:  DownloadRequest{URL: htmlURL},
+			url:  htmlURL,
+			want: "receipt.html",
+		},
+		"by url named only .html, which sanitizing turns into html": {
+			req:  DownloadRequest{URL: "https://files.slack.com/files-pri/T0TEAM-F0DOT/.html"},
+			url:  "https://files.slack.com/files-pri/T0TEAM-F0DOT/.html",
+			want: "html",
+		},
+		"by url with no extension, looked up": {
+			req:   DownloadRequest{URL: emailURL},
+			infos: map[string]File{"F0MAIL": {Name: "Your receipt", Mimetype: "text/html", URLPrivate: emailURL}},
+			url:   emailURL,
+			want:  "your_receipt",
+		},
+		"by file_id with no mimetype and a name ending in a dot": {
+			req:   DownloadRequest{FileID: "F0ODD"},
+			infos: map[string]File{"F0ODD": {Name: "receipt.html.", URLPrivate: htmlURL}},
+			url:   htmlURL,
+			want:  "receipt.html",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			api := &downloadingAPI{fakeAPI: &fakeAPI{}, infos: tc.infos, files: map[string]servedFile{
+				tc.url: {contentType: "text/html; charset=utf-8", body: receiptHTML},
+			}}
+			b := newUploadBridge(t, api)
+			dir := t.TempDir()
+			req := tc.req
+			req.Dir = dir
+
+			got, err := b.Download(context.Background(), req)
+			if err != nil {
+				t.Fatalf("Download() error = %v, want the HTML saved", err)
+			}
+			if got.Name != tc.want || got.Mimetype != "text/html" {
+				t.Errorf("Download() = %+v, want %q as text/html", got, tc.want)
+			}
+			if raw, _ := os.ReadFile(got.Path); string(raw) != receiptHTML {
+				t.Errorf("saved %q, want the receipt", raw)
+			}
+		})
+	}
+}
+
+// Without files:read the lookup fails as the download did, and when the
+// lookup says the file is not HTML, an HTML answer is still the login page.
+func TestDownloadStillRefusesALoginPageAfterTheLookup(t *testing.T) {
+	const pngURL = "https://files.slack.com/files-pri/T0TEAM-F0PNG/shot"
+	cases := map[string]*downloadingAPI{
+		"lookup refused":  {infoErr: fmt.Errorf("files.info: %w", ErrMissingScope)},
+		"lookup says png": {infos: map[string]File{"F0PNG": {Name: "shot", Mimetype: "image/png"}}},
+	}
+	for name, api := range cases {
+		t.Run(name, func(t *testing.T) {
+			api.fakeAPI = &fakeAPI{}
+			api.files = map[string]servedFile{pngURL: {contentType: "text/html", body: "<!DOCTYPE html><html>sign in</html>"}}
+			b := newUploadBridge(t, api)
+			dir := t.TempDir()
+
+			_, err := b.Download(context.Background(), DownloadRequest{URL: pngURL, Dir: dir})
+			if !errors.Is(err, ErrNotTheFile) {
+				t.Fatalf("Download() error = %v, want ErrNotTheFile", err)
+			}
+			if names := dirEntries(t, dir); len(names) != 0 {
+				t.Errorf("dir holds %v, want nothing", names)
+			}
+		})
+	}
+}
+
+func TestFileIDFromURL(t *testing.T) {
+	cases := map[string]string{
+		"https://files.slack.com/files-pri/T0TEAM-F0FILE/a.png":          "F0FILE",
+		"https://files.slack.com/files-pri/T0TEAM-F0FILE/download/a.png": "F0FILE",
+		"https://files.slack.com/files-tmb/T0TEAM-F0FILE-abc/a_360.png":  "",
+		"https://files.slack.com/files-pri/T0TEAM/a.png":                 "",
+		"https://files.slack.com/a.png":                                  "",
+	}
+	for in, want := range cases {
+		if got := fileIDFromURL(in); got != want {
+			t.Errorf("fileIDFromURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
