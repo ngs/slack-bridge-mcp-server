@@ -550,3 +550,20 @@ func TestDownloadKeepsANamedDirectoryWhenItFails(t *testing.T) {
 		t.Errorf("the named directory is gone: %v", err)
 	}
 }
+
+// Shortening a long name can stop just after a dot or a space, which Windows
+// drops from the end of a name; those are trimmed so the name stays the one
+// reported.
+func TestSanitizeFilenameDoesNotEndTheShortenedStemWithADotOrSpace(t *testing.T) {
+	for _, filler := range []string{".", " ", ". "} {
+		stem := strings.Repeat("a", maxFilenameBytes-5) + strings.Repeat(filler, 20)
+		got := SanitizeFilename(stem + ".png")
+		trimmed := strings.TrimSuffix(got, ".png")
+		if len(got) > maxFilenameBytes || strings.HasSuffix(trimmed, ".") || strings.HasSuffix(trimmed, " ") {
+			t.Errorf("SanitizeFilename(%d bytes ending in %q) = %q, want no dot or space before .png", len(stem)+4, filler, got)
+		}
+	}
+	if got := SanitizeFilename(strings.Repeat("あ", 80) + ".png"); !strings.HasSuffix(got, ".png") {
+		t.Errorf("SanitizeFilename() = %q, want the extension kept", got)
+	}
+}

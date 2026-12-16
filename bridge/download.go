@@ -181,6 +181,13 @@ func truncateFilename(name string, max int) string {
 		_, size := utf8.DecodeLastRuneInString(stem)
 		stem = stem[:len(stem)-size]
 	}
+	// The cut can land just after a dot or a space, which Windows drops from
+	// the end of a name, so the file would be saved under a name other than
+	// the one reported.
+	stem = strings.TrimRight(stem, ". ")
+	if stem == "" {
+		stem = "file"
+	}
 	return stem + ext
 }
 
