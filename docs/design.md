@@ -631,12 +631,14 @@ needed. The one constraint the SDK imposes is a Go 1.25 minimum, which is why
   the model a transcript.)
 - **Direct messages.** Channels only, which keeps the app out of the scopes and
   events that reach a DM.
-- **Fetching attachments.** A message carries its files as metadata — name,
-  type, size, `url_private`, `permalink` — and the bridge downloads none of
-  them. Whether an attachment is worth opening is a judgement about the
-  conversation, which belongs to the agent and not to the transport; nothing is
-  written to disk, and the `files:read` scope stays optional for anyone who
-  never wants the bytes.
+- **Fetching attachments unasked.** A message carries its files as metadata —
+  id, name, type, size, `url_private`, `permalink` — and the bridge downloads
+  none of them on its own. Whether an attachment is worth opening is a
+  judgement about the conversation, which belongs to the agent and not to the
+  transport, so the bytes are fetched only when the agent calls
+  `slack_download`, which keeps the bot token inside the server and saves to a
+  local file. The `files:read` scope stays optional for anyone who never wants
+  the bytes.
 - **Block Kit beyond what a reply needs.** Messages go out as a markdown block,
   and `slack_ask` adds one actions block of buttons. A reply too big for a
   block falls back to the message body, where only Slack's mrkdwn applies; a

@@ -1,0 +1,448 @@
+package bridge
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// MaxDownloadBytes is the largest attachment slack_download will save. The
+// point of the tool is to let the session open what the owner sent, and a file
+// bigger than this is not something a session can read anyway; the cap keeps
+// a mistaken call from filling the disk.
+const MaxDownloadBytes int64 = 50 << 20
+
+// SlackFileHost is the only host slack_download sends the bot token to. Every
+// url_private Slack hands out lives there, and a URL anywhere else is refused
+// before a request is made, so the token cannot be steered to another server.
+const SlackFileHost = "files.slack.com"
+
+// maxFilenameBytes bounds the saved file's name. Most file systems allow 255
+// bytes for a name; staying below that leaves room for the -N suffix added
+// when the name is already taken.
+const maxFilenameBytes = 200
+
+// ErrNotTheFile reports that Slack answered with something other than the
+// attachment — a login page, or a redirect towards one. That is what Slack does
+// when the app was installed without the files:read scope, so it is its own
+// error rather than an HTML file saved under the attachment's name.
+var ErrNotTheFile = errors.New("slack answered with a web page instead of the file")
+
+// FileDownloader fetches an attachment the bridge can see. Like FileUploader it
+// is reached by type assertion, so implementations of API from outside this
+// repository keep compiling; what they lose is slack_download, which says so.
+type FileDownloader interface {
+	// FileInfo looks a file up by its ID (files.info), for a caller that has
+	// the ID rather than the URL.
+	FileInfo(ctx context.Context, fileID string) (File, error)
+	// DownloadFile writes the bytes at rawURL to dst, authenticated with the
+	// bot token, and stops with an error past limit bytes. It is only ever
+	// handed a URL CheckDownloadURL accepted.
+	DownloadFile(ctx context.Context, rawURL string, dst io.Writer, limit int64) (FetchedFile, error)
+}
+
+// FetchedFile is what the response said about the bytes it carried.
+type FetchedFile struct {
+	// ContentType is the response's Content-Type header, as sent.
+	ContentType string
+	Size        int64
+}
+
+// DownloadRequest names an attachment, by URL or by ID, and where to save it.
+type DownloadRequest struct {
+	// URL is a url_private as slack_wait and slack_history report it.
+	URL string
+	// FileID is the file's ID, for when that is what the caller has.
+	FileID string
+	// Dir is the directory to save into. Empty means a new directory under
+	// the operating system's temporary directory.
+	Dir string
+}
+
+// DownloadResult reports the saved file.
+type DownloadResult struct {
+	Path     string `json:"path"`
+	Name     string `json:"name"`
+	Size     int64  `json:"size"`
+	Mimetype string `json:"mimetype,omitempty"`
+}
+
+// CheckDownloadURL accepts only an https URL on files.slack.com with nothing
+// unusual about it — no credentials, no other port. It is the gate between a
+// caller-supplied string and a request that carries the bot token.
+func CheckDownloadURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("not a URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return nil, fmt.Errorf("only https URLs on %s are downloaded, not %q", SlackFileHost, u.Scheme)
+	}
+	if u.User != nil {
+		return nil, errors.New("a URL carrying credentials is not downloaded")
+	}
+	if !strings.EqualFold(u.Hostname(), SlackFileHost) {
+		return nil, fmt.Errorf("only URLs on %s are downloaded, so the bot token goes nowhere else; this one is on %q", SlackFileHost, u.Hostname())
+	}
+	if p := u.Port(); p != "" && p != "443" {
+		return nil, fmt.Errorf("only the standard https port is used, not %s", p)
+	}
+	return u, nil
+}
+
+// SanitizeFilename turns a name Slack reported — which the person who uploaded
+// the file chose — into one safe to create inside the target directory: only
+// the last path element, no separators or characters Windows refuses, no
+// control characters, no leading dots that would hide it or climb out, and
+// short enough for any file system. What cannot be salvaged becomes "file".
+func SanitizeFilename(name string) string {
+	// Both separators count, whatever the platform: a name made on Windows
+	// arrives with backslashes.
+	if i := strings.LastIndexAny(name, `/\`); i >= 0 {
+		name = name[i+1:]
+	}
+
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r == utf8.RuneError, unicode.IsControl(r):
+			continue
+		case strings.ContainsRune(`<>:"|?*`, r):
+			b.WriteRune('_')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	name = strings.TrimSpace(b.String())
+	// Leading dots hide the file on Unix and make "." and ".." possible;
+	// trailing dots and spaces are dropped by Windows, which would then save
+	// it under a different name from the one reported.
+	name = strings.TrimLeft(name, ".")
+	name = strings.TrimRight(name, ". ")
+	if name == "" {
+		return "file"
+	}
+	if isWindowsReservedName(name) {
+		name = "_" + name
+	}
+	return truncateFilename(name, maxFilenameBytes)
+}
+
+// isWindowsReservedName reports a device name Windows will not create a file
+// under, with or without an extension: CON, NUL, COM1 and the like.
+func isWindowsReservedName(name string) bool {
+	stem := strings.ToUpper(name)
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return true
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) {
+		return stem[3] >= '1' && stem[3] <= '9'
+	}
+	return false
+}
+
+// truncateFilename shortens name to at most max bytes, keeping the extension
+// when it is short enough to be one, and never cutting a character in half.
+func truncateFilename(name string, max int) string {
+	if len(name) <= max {
+		return name
+	}
+	ext := filepath.Ext(name)
+	if len(ext) > 16 {
+		ext = ""
+	}
+	stem := strings.TrimSuffix(name, ext)
+	budget := max - len(ext)
+	for len(stem) > budget {
+		_, size := utf8.DecodeLastRuneInString(stem)
+		stem = stem[:len(stem)-size]
+	}
+	return stem + ext
+}
+
+// IsLoginPage reports whether a response that should have been the attachment
+// is a web page instead. A Content-Type of text/html, or failing a useful one,
+// bytes that sniff as HTML, is the sign — unless the attachment really is an
+// HTML file, which its name or its mimetype says.
+func IsLoginPage(contentType string, head []byte, name, mimetype string) bool {
+	if expectsHTML(name, mimetype) {
+		return false
+	}
+	mediaType, _, _ := mime.ParseMediaType(contentType)
+	switch mediaType {
+	case "text/html", "application/xhtml+xml":
+		return true
+	case "", "application/octet-stream":
+		return strings.HasPrefix(http.DetectContentType(head), "text/html")
+	}
+	return false
+}
+
+func expectsHTML(name, mimetype string) bool {
+	if mt, _, _ := mime.ParseMediaType(mimetype); mt == "text/html" || mt == "application/xhtml+xml" {
+		return true
+	}
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".html", ".htm", ".xhtml":
+		return true
+	}
+	return false
+}
+
+// Download saves an attachment the owner sent to a local file and reports
+// where. The bot token stays inside the connection: the caller gets a path,
+// never the token, and the request carrying it only ever goes to
+// files.slack.com.
+func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadResult, error) {
+	if (req.URL == "") == (req.FileID == "") {
+		return DownloadResult{}, errors.New("pass exactly one of url or file_id")
+	}
+	// A URL is checked before connecting, so a wrong one is answered without
+	// opening a socket.
+	if req.URL != "" {
+		if _, err := CheckDownloadURL(req.URL); err != nil {
+			return DownloadResult{}, err
+		}
+	}
+	if req.Dir != "" {
+		info, err := os.Stat(req.Dir)
+		if err != nil {
+			return DownloadResult{}, fmt.Errorf("the directory to save into: %w", err)
+		}
+		if !info.IsDir() {
+			return DownloadResult{}, fmt.Errorf("%s is not a directory", req.Dir)
+		}
+	}
+
+	api, _, err := b.apiForCall()
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	downloader, ok := api.(FileDownloader)
+	if !ok {
+		return DownloadResult{}, errors.New("this Slack connection cannot download files")
+	}
+
+	var meta File
+	rawURL := req.URL
+	if req.FileID != "" {
+		meta, err = downloader.FileInfo(ctx, req.FileID)
+		if err != nil {
+			if errors.Is(err, ErrMissingScope) {
+				return DownloadResult{}, fmt.Errorf("%w: looking a file up needs the files:read bot scope; add it to the app and reinstall it", err)
+			}
+			return DownloadResult{}, err
+		}
+		if meta.URLPrivate == "" {
+			return DownloadResult{}, fmt.Errorf("slack reported no download URL for file %s", req.FileID)
+		}
+		if _, err := CheckDownloadURL(meta.URLPrivate); err != nil {
+			return DownloadResult{}, fmt.Errorf("file %s: %w", req.FileID, err)
+		}
+		if int64(meta.Size) > MaxDownloadBytes {
+			return DownloadResult{}, fmt.Errorf("file %s is %d bytes, over the %d byte limit for a download", req.FileID, meta.Size, MaxDownloadBytes)
+		}
+		rawURL = meta.URLPrivate
+	}
+
+	name := meta.Name
+	if name == "" {
+		name = filenameFromURL(rawURL)
+	}
+	name = SanitizeFilename(name)
+
+	dir := req.Dir
+	if dir == "" {
+		dir, err = os.MkdirTemp("", "slack-download-")
+		if err != nil {
+			return DownloadResult{}, fmt.Errorf("making a directory to save into: %w", err)
+		}
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+
+	// The bytes go to a hidden partial file first, so a failed or refused
+	// download never leaves something under the attachment's name.
+	part, err := os.CreateTemp(dir, ".slack-download-*.part")
+	if err != nil {
+		return DownloadResult{}, fmt.Errorf("creating a file in %s: %w", dir, err)
+	}
+	partPath := part.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(partPath)
+		}
+	}()
+
+	fetched, err := downloader.DownloadFile(ctx, rawURL, part, MaxDownloadBytes)
+	if closeErr := part.Close(); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotTheFile) {
+			return DownloadResult{}, fmt.Errorf("%w; the app is probably missing the files:read bot scope — add it and reinstall the app", err)
+		}
+		return DownloadResult{}, err
+	}
+
+	head, err := readHead(partPath, 512)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	if IsLoginPage(fetched.ContentType, head, name, meta.Mimetype) {
+		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
+	}
+
+	final, err := claimName(dir, name)
+	if err != nil {
+		return DownloadResult{}, err
+	}
+	if err := os.Rename(partPath, final); err != nil {
+		_ = os.Remove(final)
+		return DownloadResult{}, fmt.Errorf("saving %s: %w", final, err)
+	}
+	keep = true
+
+	mimetype := meta.Mimetype
+	if mimetype == "" {
+		if mt, _, err := mime.ParseMediaType(fetched.ContentType); err == nil && mt != "application/octet-stream" {
+			mimetype = mt
+		} else {
+			mimetype, _, _ = mime.ParseMediaType(http.DetectContentType(head))
+		}
+	}
+	return DownloadResult{Path: final, Name: filepath.Base(final), Size: fetched.Size, Mimetype: mimetype}, nil
+}
+
+// filenameFromURL takes the last element of a url_private's path, which is the
+// file's name: https://files.slack.com/files-pri/T0-F0/report.pdf.
+func filenameFromURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	base := path.Base(u.Path)
+	if base == "." || base == "/" {
+		return ""
+	}
+	return base
+}
+
+// claimName creates an empty file under name in dir, or under name-1, name-2
+// and so on when it is taken, so a download never replaces a file already
+// there. The rename that follows replaces only this placeholder.
+func claimName(dir, name string) (string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; i < 1000; i++ {
+		candidate := name
+		if i > 0 {
+			candidate = stem + "-" + strconv.Itoa(i) + ext
+		}
+		p := filepath.Join(dir, candidate)
+		f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			_ = f.Close()
+			return p, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("creating %s: %w", p, err)
+		}
+	}
+	return "", fmt.Errorf("no free name for %s in %s", name, dir)
+}
+
+func readHead(p string, n int) ([]byte, error) {
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	buf := make([]byte, n)
+	read, err := io.ReadFull(f, buf)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, err
+	}
+	return buf[:read], nil
+}
+
+func describeType(contentType string) string {
+	if contentType == "" {
+		return "no Content-Type"
+	}
+	return contentType
+}
+
+// errTooLarge marks a body that ran past the limit.
+var errTooLarge = errors.New("the file is over the download limit")
+
+// fetchPrivateFile GETs rawURL with the token as a bearer credential and copies
+// at most limit bytes of a 200 answer to dst.
+//
+// It follows a redirect only within the original host. Slack sends a request
+// it will not serve towards its login page on another host; following it would
+// save that page as the file, and Go's client would at best drop the token on
+// the way, so the redirect is stopped here and reported as ErrNotTheFile.
+func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token string, dst io.Writer, limit int64) (FetchedFile, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return FetchedFile{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	host := req.URL.Host
+	bounded := *client
+	bounded.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if !strings.EqualFold(r.URL.Host, host) {
+			return fmt.Errorf("%w: it redirected to %s", ErrNotTheFile, r.URL.Host)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+
+	resp, err := bounded.Do(req)
+	if err != nil {
+		return FetchedFile{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return FetchedFile{}, fmt.Errorf("the file URL answered %s", resp.Status)
+	}
+	if resp.ContentLength > limit {
+		return FetchedFile{}, fmt.Errorf("%w: %d bytes, over the %d byte limit", errTooLarge, resp.ContentLength, limit)
+	}
+
+	n, err := io.Copy(dst, io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return FetchedFile{}, fmt.Errorf("reading the file: %w", err)
+	}
+	if n > limit {
+		return FetchedFile{}, fmt.Errorf("%w: over %d bytes", errTooLarge, limit)
+	}
+	return FetchedFile{ContentType: resp.Header.Get("Content-Type"), Size: n}, nil
+}

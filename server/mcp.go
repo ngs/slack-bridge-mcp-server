@@ -35,9 +35,10 @@ the channel goes to the home channel regardless of where the question came from.
 To share a file — a screenshot, a log, a report you made — use slack_upload with a local path,
 the same channel and thread_ts as a reply, and an optional initial_comment.
 A message may carry files: an attachment the owner sent, reported as metadata rather than
-content. When they ask you about one, fetch its url_private with the bot token in an
-Authorization: Bearer header — it is not a public link — and expect a login page instead of
-the file if the app was installed without the files:read scope.
+content. When they ask you about one, save it with slack_download, passing its url_private
+(or its id), and open the path it returns with your own file-reading tool. Do not fetch
+url_private yourself: it is not a public link, and the token it needs stays in this server.
+The download fails and says so if the app was installed without the files:read scope.
 Only the owner reaches you. In the home channel everything they say is relayed; in any
 other channel, they open a conversation by mentioning you, and from then on everything they
 say in that thread reaches you without another mention. Nobody else's messages are relayed
@@ -89,6 +90,13 @@ type UploadArgs struct {
 	InitialComment string `json:"initial_comment,omitempty" jsonschema:"a message posted with the file"`
 	Filename       string `json:"filename,omitempty" jsonschema:"the name Slack shows for the file; defaults to the file's own name"`
 	Title          string `json:"title,omitempty" jsonschema:"the title shown above the file; defaults to the file name"`
+}
+
+// DownloadArgs is the argument set for slack_download.
+type DownloadArgs struct {
+	URL    string `json:"url,omitempty" jsonschema:"the url_private of the attachment, as slack_wait or slack_history reported it; pass this or file_id"`
+	FileID string `json:"file_id,omitempty" jsonschema:"the id of the attachment, as slack_wait or slack_history reported it; pass this or url"`
+	Dir    string `json:"dir,omitempty" jsonschema:"an existing directory on the machine this server runs on to save the file into; defaults to a new directory under the system temporary directory"`
 }
 
 // AckArgs is the argument set for slack_ack.
@@ -149,7 +157,7 @@ type AckResult struct {
 	Emoji string `json:"emoji"`
 }
 
-// New builds the MCP server and registers the nine bridge tools.
+// New builds the MCP server and registers the ten bridge tools.
 func New(b *bridge.Bridge) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    ServerName,
@@ -160,7 +168,7 @@ func New(b *bridge.Bridge) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "slack_wait",
 		Title:       "Wait for a Slack message or reaction",
-		Description: "Block until the owner sends a message or somebody reacts to one, or the timeout expires. Delivers from the home channel and from any conversation they opened by mentioning you elsewhere; each message says which channel it came from. A message the owner attached something to carries a files array describing it — the metadata, not the bytes, which you fetch from url_private with the bot token if you need them. Emoji come back in a reactions array beside the messages, from anybody and not only the owner, so a post you asked people to answer with a reaction tells you the answers; either kind on its own ends the wait. Returns any messages missed while the session was down; reactions are live only, and slack_reactions reads back the ones that were missed. A result with reactions_dropped true means some emoji were lost outright: re-read any tally you are counting. Marks messages it delivers as received, and starts the progress indicator, so it is not a read-only call.",
+		Description: "Block until the owner sends a message or somebody reacts to one, or the timeout expires. Delivers from the home channel and from any conversation they opened by mentioning you elsewhere; each message says which channel it came from. A message the owner attached something to carries a files array describing it — the metadata, not the bytes, which slack_download saves to a local file if you need them. Emoji come back in a reactions array beside the messages, from anybody and not only the owner, so a post you asked people to answer with a reaction tells you the answers; either kind on its own ends the wait. Returns any messages missed while the session was down; reactions are live only, and slack_reactions reads back the ones that were missed. A result with reactions_dropped true means some emoji were lost outright: re-read any tally you are counting. Marks messages it delivers as received, and starts the progress indicator, so it is not a read-only call.",
 		// Not ReadOnlyHint: delivering messages reacts to them and starts the
 		// elapsed-time indicator, both of which write to the channel. A client
 		// may use that hint to decide what to allow without asking.
@@ -211,6 +219,19 @@ func New(b *bridge.Bridge) *mcp.Server {
 		})
 		if err != nil {
 			return nil, bridge.UploadResult{}, err
+		}
+		return nil, result, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "slack_download",
+		Title:       "Save a Slack attachment to a local file",
+		Description: "Save a file the owner attached — given its url_private or its id from slack_wait or slack_history — to a local file, and return the file's absolute path, name, size and mimetype. To read an attachment, call this first and then open the returned path with your own file-reading tool; do not fetch url_private yourself, since it needs the bot token, which never leaves this server. Only URLs on files.slack.com are accepted. Files over 50 MB are refused. The file is saved under its own name, made safe for the file system, and never replaces an existing file. Needs the files:read bot scope; without it Slack answers with a login page, and the call fails and says so instead of saving it.",
+		Annotations: &mcp.ToolAnnotations{OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, args DownloadArgs) (*mcp.CallToolResult, bridge.DownloadResult, error) {
+		result, err := b.Download(ctx, bridge.DownloadRequest{URL: args.URL, FileID: args.FileID, Dir: args.Dir})
+		if err != nil {
+			return nil, bridge.DownloadResult{}, err
 		}
 		return nil, result, nil
 	})
