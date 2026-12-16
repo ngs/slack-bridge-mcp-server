@@ -33,6 +33,7 @@ const screenshot = `{
 
 // wantScreenshot is what the file above must arrive as.
 var wantScreenshot = File{
+	ID:         "F0FILEID",
 	Name:       "image.png",
 	Mimetype:   "image/png",
 	Size:       88731,

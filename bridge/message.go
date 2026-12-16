@@ -39,6 +39,8 @@ type Message struct {
 // forty more fields, thumbnails and preview HTML among them, and putting those
 // in front of a model would cost more context than the attachment is worth.
 type File struct {
+	// ID is Slack's file ID, which slack_download accepts in place of the URL.
+	ID       string `json:"id,omitempty"`
 	Name     string `json:"name,omitempty"`
 	Mimetype string `json:"mimetype,omitempty"`
 	// Size is the file's length in bytes.

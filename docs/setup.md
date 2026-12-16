@@ -53,7 +53,7 @@ at [Generate the two tokens](#generate-the-two-tokens).
    | `reactions:read` | `reactions.get` for [`slack_reactions`](../README.md#reactions-come-back-too), and required by the `reaction_added` / `reaction_removed` subscriptions below |
    | `users:read` | `users.info`, which turns user IDs into names in [`slack_history`](../README.md#reading-the-channel) results. Optional: without it the tool falls back to raw IDs |
    | `app_mentions:read` | Required by the `app_mention` event subscription — Slack rejects a manifest, and the event subscription screen refuses the event, without it |
-   | `files:read` | Downloading an [attachment](../README.md#attachments) from its `url_private`. Optional, and only for the download: Slack reports a message's files either way, so uploads are delivered with their names, sizes and links whether or not you add it — without it, fetching the file itself gets a login page instead |
+   | `files:read` | Downloading an [attachment](../README.md#attachments) with `slack_download`, and `files.info` when it is given a `file_id`. Optional, and only for the download: Slack reports a message's files either way, so uploads are delivered with their names, sizes and links whether or not you add it — without it, `slack_download` gets a login page instead of the file and fails with an error naming the scope |
    | `files:write` | `files.getUploadURLExternal` and `files.completeUploadExternal`, for [`slack_upload`](../README.md#sending-files). Optional: without it that one tool fails with an error naming the scope |
 
    Nothing else is called. There is no user token, and the server never reads a
@@ -306,8 +306,8 @@ instructions. Uploads count as messages: a screenshot arrives with or without a
 caption.
 
 **The agent sees my screenshot but cannot open it.** The `files:read` scope is
-missing, so the `url_private` link in the message answers with a Slack login
-page rather than the file. Add it under **OAuth & Permissions** and reinstall.
+missing, so Slack answers `slack_download` with a login page rather than the
+file, and the tool fails with an error naming the scope. Add it under **OAuth & Permissions** and reinstall.
 Everything else about the message — its caption, the file's name, type and size,
 and the `permalink` you can both open in Slack — works without the scope.
 

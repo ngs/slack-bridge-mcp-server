@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -235,6 +236,7 @@ func toFiles(files []slack.File) []File {
 	out := make([]File, 0, len(files))
 	for _, f := range files {
 		out = append(out, File{
+			ID:         f.ID,
 			Name:       f.Name,
 			Mimetype:   f.Mimetype,
 			Size:       f.Size,
@@ -427,6 +429,26 @@ func (w *webAPI) UploadFile(ctx context.Context, f FileUpload) (UploadedFile, er
 		out.ID, out.Title = done.Files[0].ID, done.Files[0].Title
 	}
 	return out, nil
+}
+
+// FileInfo looks a file up with files.info, which needs the files:read scope.
+func (w *webAPI) FileInfo(ctx context.Context, fileID string) (File, error) {
+	f, _, _, err := w.client.GetFileInfoContext(ctx, fileID, 0, 0)
+	if err != nil {
+		return File{}, apiError("files.info", err)
+	}
+	files := toFiles([]slack.File{*f})
+	return files[0], nil
+}
+
+// DownloadFile fetches a url_private with the bot token. It checks the URL
+// again here, beside the token, so no caller can hand it one that would send
+// the token anywhere but files.slack.com.
+func (w *webAPI) DownloadFile(ctx context.Context, rawURL string, dst io.Writer, limit int64) (FetchedFile, error) {
+	if _, err := CheckDownloadURL(rawURL); err != nil {
+		return FetchedFile{}, err
+	}
+	return fetchPrivateFile(ctx, w.httpClient, rawURL, w.token, dst, limit)
 }
 
 func (w *webAPI) Update(ctx context.Context, channel, ts, text string) error {

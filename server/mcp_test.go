@@ -65,7 +65,7 @@ func TestServerExposesTheBridgeTools(t *testing.T) {
 		got[tool.Name] = tool
 	}
 
-	want := []string{"slack_wait", "slack_post", "slack_ack", "slack_ask", "slack_history", "slack_reactions", "slack_progress", "slack_status", "slack_upload"}
+	want := []string{"slack_wait", "slack_post", "slack_ack", "slack_ask", "slack_history", "slack_reactions", "slack_progress", "slack_status", "slack_upload", "slack_download"}
 	if len(got) != len(want) {
 		t.Errorf("ListTools() returned %d tools, want %d", len(got), len(want))
 	}
@@ -261,6 +261,26 @@ func TestUploadToolReportsABadPathAsAToolError(t *testing.T) {
 	}
 	if text := renderContent(result.Content); !strings.Contains(text, missing) {
 		t.Errorf("slack_upload error = %q; want it to name the path", text)
+	}
+}
+
+// A URL off files.slack.com is refused as a tool error before the bridge tries
+// Slack, so the bot token is never sent to it.
+func TestDownloadToolRefusesAURLOffSlack(t *testing.T) {
+	session := connect(t, unconfiguredBridge(t))
+
+	result, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+		Name:      "slack_download",
+		Arguments: map[string]any{"url": "https://attacker.example/files-pri/T-F/x.png"},
+	})
+	if err != nil {
+		t.Fatalf("CallTool(slack_download) error = %v; want the failure inside the result", err)
+	}
+	if !result.IsError {
+		t.Fatal("slack_download accepted a URL off files.slack.com, want IsError")
+	}
+	if text := renderContent(result.Content); !strings.Contains(text, "files.slack.com") {
+		t.Errorf("slack_download error = %q; want it to name files.slack.com", text)
 	}
 }
 
