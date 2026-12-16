@@ -2,6 +2,8 @@ package bridge
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -267,32 +269,55 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 	name = SanitizeFilename(name)
 
 	dir := req.Dir
+	madeDir := false
 	if dir == "" {
 		dir, err = os.MkdirTemp("", "slack-download-")
 		if err != nil {
 			return DownloadResult{}, fmt.Errorf("making a directory to save into: %w", err)
 		}
+		madeDir = true
 	}
+	keep := false
+	// A directory made for this download is removed again when the download
+	// fails, so failures do not pile up empty directories in the temp dir.
+	// The partial file is removed first (deferred later, so run earlier), and
+	// os.Remove only takes a directory that is empty.
+	defer func() {
+		if madeDir && !keep {
+			_ = os.Remove(dir)
+		}
+	}()
 	dir, err = filepath.Abs(dir)
 	if err != nil {
 		return DownloadResult{}, err
 	}
 
+	// Every file operation goes through an os.Root on the directory, so no
+	// name — the one Slack reported included — can reach outside it, even
+	// through a symlink.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return DownloadResult{}, fmt.Errorf("opening %s: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+
 	// The bytes go to a hidden partial file first, so a failed or refused
 	// download never leaves something under the attachment's name.
-	part, err := os.CreateTemp(dir, ".slack-download-*.part")
+	part, partName, err := createPart(root)
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("creating a file in %s: %w", dir, err)
 	}
-	partPath := part.Name()
-	keep := false
 	defer func() {
 		if !keep {
-			_ = os.Remove(partPath)
+			_ = root.Remove(partName)
 		}
 	}()
 
 	fetched, err := downloader.DownloadFile(ctx, rawURL, part, MaxDownloadBytes)
+	var head []byte
+	if err == nil {
+		head, err = readHead(part, 512)
+	}
 	if closeErr := part.Close(); err == nil && closeErr != nil {
 		err = closeErr
 	}
@@ -302,24 +327,20 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 		return DownloadResult{}, err
 	}
-
-	head, err := readHead(partPath, 512)
-	if err != nil {
-		return DownloadResult{}, err
-	}
 	if IsLoginPage(fetched.ContentType, head, name, meta.Mimetype) {
 		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
 	}
 
-	final, err := claimName(dir, name)
+	finalName, err := claimName(root, name)
 	if err != nil {
-		return DownloadResult{}, err
+		return DownloadResult{}, fmt.Errorf("saving into %s: %w", dir, err)
 	}
-	if err := os.Rename(partPath, final); err != nil {
-		_ = os.Remove(final)
-		return DownloadResult{}, fmt.Errorf("saving %s: %w", final, err)
+	if err := root.Rename(partName, finalName); err != nil {
+		_ = root.Remove(finalName)
+		return DownloadResult{}, fmt.Errorf("saving %s: %w", filepath.Join(dir, finalName), err)
 	}
 	keep = true
+	final := filepath.Join(dir, finalName)
 
 	mimetype := meta.Mimetype
 	if mimetype == "" {
@@ -346,10 +367,10 @@ func filenameFromURL(raw string) string {
 	return base
 }
 
-// claimName creates an empty file under name in dir, or under name-1, name-2
+// claimName creates an empty file under name in root, or under name-1, name-2
 // and so on when it is taken, so a download never replaces a file already
 // there. The rename that follows replaces only this placeholder.
-func claimName(dir, name string) (string, error) {
+func claimName(root *os.Root, name string) (string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 0; i < 1000; i++ {
@@ -357,28 +378,44 @@ func claimName(dir, name string) (string, error) {
 		if i > 0 {
 			candidate = stem + "-" + strconv.Itoa(i) + ext
 		}
-		p := filepath.Join(dir, candidate)
-		f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := root.OpenFile(candidate, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
 			_ = f.Close()
-			return p, nil
+			return candidate, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return "", fmt.Errorf("creating %s: %w", p, err)
+			return "", fmt.Errorf("creating %s: %w", candidate, err)
 		}
 	}
-	return "", fmt.Errorf("no free name for %s in %s", name, dir)
+	return "", fmt.Errorf("no free name for %s", name)
 }
 
-func readHead(p string, n int) ([]byte, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		return nil, err
+// createPart creates the hidden partial file a download is written to, under
+// a random name nothing else will pick.
+func createPart(root *os.Root) (*os.File, string, error) {
+	for i := 0; i < 10; i++ {
+		var r [8]byte
+		if _, err := rand.Read(r[:]); err != nil {
+			return nil, "", err
+		}
+		name := ".slack-download-" + hex.EncodeToString(r[:]) + ".part"
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			return f, name, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
+		}
 	}
-	defer func() { _ = f.Close() }()
+	return nil, "", errors.New("no free name for a partial file")
+}
+
+// readHead reads up to n bytes from the start of f, which is still open from
+// the download, for sniffing what it holds.
+func readHead(f *os.File, n int) ([]byte, error) {
 	buf := make([]byte, n)
-	read, err := io.ReadFull(f, buf)
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+	read, err := f.ReadAt(buf, 0)
+	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
 	return buf[:read], nil
@@ -397,7 +434,7 @@ var errTooLarge = errors.New("the file is over the download limit")
 // fetchPrivateFile GETs rawURL with the token as a bearer credential and copies
 // at most limit bytes of a 200 answer to dst.
 //
-// It follows a redirect only within the original host. Slack sends a request
+// It follows a redirect only within the original host and scheme. Slack sends a request
 // it will not serve towards its login page on another host; following it would
 // save that page as the file, and Go's client would at best drop the token on
 // the way, so the redirect is stopped here and reported as ErrNotTheFile.
@@ -411,11 +448,16 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
-	host := req.URL.Host
+	host, scheme := req.URL.Host, req.URL.Scheme
 	bounded := *client
 	bounded.CheckRedirect = func(r *http.Request, via []*http.Request) error {
 		if !strings.EqualFold(r.URL.Host, host) {
 			return fmt.Errorf("%w: it redirected to %s", ErrNotTheFile, r.URL.Host)
+		}
+		// Go keeps the Authorization header on a same-host redirect, so a
+		// change of scheme would send the token in the clear over http.
+		if !strings.EqualFold(r.URL.Scheme, scheme) {
+			return fmt.Errorf("refusing a redirect from %s to %s, which would send the token over it", scheme, r.URL.Scheme)
 		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")

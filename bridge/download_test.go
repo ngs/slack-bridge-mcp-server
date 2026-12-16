@@ -491,3 +491,57 @@ func TestFetchPrivateFileReportsANon200Answer(t *testing.T) {
 		t.Fatalf("fetchPrivateFile() error = %v, want the 403 reported", err)
 	}
 }
+
+// Go keeps the Authorization header on a redirect to the same host, so one
+// from https to http would send the token in the clear. It is refused before
+// the request is made.
+func TestFetchPrivateFileRefusesARedirectToPlainHTTP(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://"+r.Host+"/plain", http.StatusFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := fetchPrivateFile(context.Background(), srv.Client(), srv.URL+"/f.png", "xoxb-secret", io.Discard, 100)
+	if err == nil || !strings.Contains(err.Error(), "refusing a redirect") {
+		t.Fatalf("fetchPrivateFile() error = %v, want the downgrade refused", err)
+	}
+}
+
+// A directory made for a download that then fails is removed again, so
+// failures do not leave empty directories in the temporary directory.
+func TestDownloadRemovesTheDirectoryItMadeWhenItFails(t *testing.T) {
+	tmp := t.TempDir()
+	for _, v := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(v, tmp)
+	}
+	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
+		testFileURL: {contentType: "text/html", body: "<!DOCTYPE html><html></html>"},
+	}}
+	b := newUploadBridge(t, api)
+
+	if _, err := b.Download(context.Background(), DownloadRequest{URL: testFileURL}); !errors.Is(err, ErrNotTheFile) {
+		t.Fatalf("Download() error = %v, want ErrNotTheFile", err)
+	}
+	if names := dirEntries(t, tmp); len(names) != 0 {
+		t.Errorf("temporary directory holds %v after a failed download, want nothing", names)
+	}
+}
+
+// A directory the caller named is theirs, and stays when a download fails.
+func TestDownloadKeepsANamedDirectoryWhenItFails(t *testing.T) {
+	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
+		testFileURL: {err: errors.New("network down")},
+	}}
+	b := newUploadBridge(t, api)
+	dir := filepath.Join(t.TempDir(), "keep")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.Download(context.Background(), DownloadRequest{URL: testFileURL, Dir: dir}); err == nil {
+		t.Fatal("Download() succeeded, want the fetch error")
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Errorf("the named directory is gone: %v", err)
+	}
+}
