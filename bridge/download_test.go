@@ -124,6 +124,11 @@ func TestSanitizeFilename(t *testing.T) {
 		"reserved device":    {"CON.txt", "_CON.txt"},
 		"reserved com":       {"com1", "_com1"},
 		"not reserved":       {"COM10.txt", "COM10.txt"},
+		"reserved com0":      {"com0.log", "_com0.log"},
+		"reserved lpt9":      {"LPT9", "_LPT9"},
+		"superscript com":    {"COM¹.txt", "_COM¹.txt"},
+		"superscript lpt":    {"lpt³", "_lpt³"},
+		"superscript pair":   {"COM¹²", "COM¹²"},
 		"japanese":           {"議事録.pdf", "議事録.pdf"},
 	}
 	for name, tc := range cases {

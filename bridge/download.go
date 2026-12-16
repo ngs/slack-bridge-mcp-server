@@ -152,8 +152,15 @@ func isWindowsReservedName(name string) bool {
 	case "CON", "PRN", "AUX", "NUL":
 		return true
 	}
-	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) {
-		return stem[3] >= '1' && stem[3] <= '9'
+	// COM and LPT take one digit, 0 to 9, or one of the superscripts ¹ ² ³,
+	// which Windows treats as the same ports.
+	for _, prefix := range []string{"COM", "LPT"} {
+		if rest, ok := strings.CutPrefix(stem, prefix); ok {
+			switch rest {
+			case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+				return true
+			}
+		}
 	}
 	return false
 }
