@@ -135,10 +135,15 @@ func SanitizeFilename(name string) string {
 	if name == "" {
 		return "file"
 	}
+	// The reserved-name check comes after shortening, since the cut can turn a
+	// long name into one: "CON" and 197 spaces before ".txt" ends as CON.txt.
+	// A name that starts with "_" is never reserved, and shortening keeps the
+	// front of the name, so one more pass cannot bring it back.
+	name = truncateFilename(name, maxFilenameBytes)
 	if isWindowsReservedName(name) {
-		name = "_" + name
+		name = truncateFilename("_"+name, maxFilenameBytes)
 	}
-	return truncateFilename(name, maxFilenameBytes)
+	return name
 }
 
 // isWindowsReservedName reports a device name Windows will not create a file
@@ -148,6 +153,9 @@ func isWindowsReservedName(name string) bool {
 	if i := strings.IndexByte(stem, '.'); i >= 0 {
 		stem = stem[:i]
 	}
+	// Windows ignores spaces between the device name and the extension, so
+	// "CON .txt" is CON too.
+	stem = strings.TrimRight(stem, " ")
 	switch stem {
 	case "CON", "PRN", "AUX", "NUL":
 		return true

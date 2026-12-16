@@ -567,3 +567,20 @@ func TestSanitizeFilenameDoesNotEndTheShortenedStemWithADotOrSpace(t *testing.T)
 		t.Errorf("SanitizeFilename() = %q, want the extension kept", got)
 	}
 }
+
+// Shortening can turn a long name into a device name — "CON", 197 spaces and
+// "notes.txt" ends as CON.txt — so the reserved-name check runs on the
+// shortened name, and the result stays within the cap.
+func TestSanitizeFilenameChecksReservedNamesAfterShortening(t *testing.T) {
+	cases := map[string]string{
+		"CON" + strings.Repeat(" ", 197) + "notes.txt": "_CON.txt",
+		"lpt¹" + strings.Repeat(".", 200) + "x.log":    "_lpt¹.log",
+		"CON .txt": "_CON .txt",
+	}
+	for in, want := range cases {
+		got := SanitizeFilename(in)
+		if got != want || len(got) > maxFilenameBytes {
+			t.Errorf("SanitizeFilename(%d bytes starting %q) = %q, want %q", len(in), in[:4], got, want)
+		}
+	}
+}
