@@ -584,3 +584,33 @@ func TestSanitizeFilenameChecksReservedNamesAfterShortening(t *testing.T) {
 		}
 	}
 }
+
+// publish takes a name with a link, which fails instead of replacing, so a
+// file that appears under the chosen name is never overwritten: the next
+// suffix is taken instead, and the partial file's bytes land there.
+func TestPublishNeverReplacesAFileThatIsThere(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = root.Close() })
+	for name, body := range map[string]string{".x.part": "new", "a.png": "theirs", "a-1.png": "theirs too"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := publish(root, ".x.part", "a.png")
+	if err != nil {
+		t.Fatalf("publish() error = %v", err)
+	}
+	if got != "a-2.png" {
+		t.Errorf("publish() = %q, want a-2.png", got)
+	}
+	for name, want := range map[string]string{"a.png": "theirs", "a-1.png": "theirs too", "a-2.png": "new"} {
+		if raw, _ := os.ReadFile(filepath.Join(dir, name)); string(raw) != want {
+			t.Errorf("%s holds %q, want %q", name, raw, want)
+		}
+	}
+}

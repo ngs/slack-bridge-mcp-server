@@ -353,15 +353,14 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
 	}
 
-	finalName, err := claimName(root, name)
+	finalName, err := publish(root, partName, name)
 	if err != nil {
 		return DownloadResult{}, fmt.Errorf("saving into %s: %w", dir, err)
 	}
-	if err := root.Rename(partName, finalName); err != nil {
-		_ = root.Remove(finalName)
-		return DownloadResult{}, fmt.Errorf("saving %s: %w", filepath.Join(dir, finalName), err)
-	}
 	keep = true
+	// The partial file is now a second name for the saved one, or already
+	// gone if publish had to rename it.
+	_ = root.Remove(partName)
 	final := filepath.Join(dir, finalName)
 
 	mimetype := meta.Mimetype
@@ -389,9 +388,53 @@ func filenameFromURL(raw string) string {
 	return base
 }
 
+// publish gives the finished partial file its name, or name-1, name-2 and so
+// on when that is taken, without ever replacing a file already there.
+//
+// It does so with a hard link, which fails rather than replaces when the name
+// exists, so there is no moment between choosing a free name and taking it in
+// which another process could put a file there and have it overwritten. The
+// caller removes the partial file's own name afterwards.
+//
+// A file system without hard links falls back to claiming the name with an
+// empty placeholder and renaming over it, which is only as safe as nothing
+// else writing that name in between.
+func publish(root *os.Root, partName, name string) (string, error) {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; i < 1000; i++ {
+		candidate := name
+		if i > 0 {
+			candidate = stem + "-" + strconv.Itoa(i) + ext
+		}
+		err := root.Link(partName, candidate)
+		if err == nil {
+			return candidate, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return publishByRename(root, partName, name)
+	}
+	return "", fmt.Errorf("no free name for %s", name)
+}
+
+// publishByRename is publish for a file system without hard links.
+func publishByRename(root *os.Root, partName, name string) (string, error) {
+	finalName, err := claimName(root, name)
+	if err != nil {
+		return "", err
+	}
+	if err := root.Rename(partName, finalName); err != nil {
+		_ = root.Remove(finalName)
+		return "", fmt.Errorf("saving %s: %w", finalName, err)
+	}
+	return finalName, nil
+}
+
 // claimName creates an empty file under name in root, or under name-1, name-2
 // and so on when it is taken, so a download never replaces a file already
-// there. The rename that follows replaces only this placeholder.
+// there. publishByRename then renames over only this placeholder.
 func claimName(root *os.Root, name string) (string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
