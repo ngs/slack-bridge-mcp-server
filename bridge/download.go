@@ -130,7 +130,9 @@ func SanitizeFilename(name string) string {
 	// Leading dots hide the file on Unix and make "." and ".." possible;
 	// trailing dots and spaces are dropped by Windows, which would then save
 	// it under a different name from the one reported.
-	name = strings.TrimLeft(name, ".")
+	// Spaces are taken with the leading dots, so ". CON" cannot leave a
+	// space in front of a device name.
+	name = strings.TrimLeft(name, ". ")
 	name = strings.TrimRight(name, ". ")
 	if name == "" {
 		return "file"
@@ -146,31 +148,31 @@ func SanitizeFilename(name string) string {
 	return name
 }
 
-// isWindowsReservedName reports a device name Windows will not create a file
-// under, with or without an extension: CON, NUL, COM1 and the like.
+// windowsReservedNames are the device names Windows will not create a file
+// under: the console and its input and output, the printer, the auxiliary
+// port, the null device, and the serial and parallel ports 0 to 9 plus the
+// superscript ¹ ² ³, which Windows reads as the same ports.
+var windowsReservedNames = func() map[string]bool {
+	names := map[string]bool{"CON": true, "CONIN$": true, "CONOUT$": true, "PRN": true, "AUX": true, "NUL": true}
+	for _, port := range []string{"COM", "LPT"} {
+		for _, n := range []string{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"} {
+			names[port+n] = true
+		}
+	}
+	return names
+}()
+
+// isWindowsReservedName reports a name Windows treats as a device rather than
+// a file. Windows matches the part before the first dot, in any case, and
+// ignores spaces and dots at its end, so "con.txt", "CON .txt", "NUL.tar.gz"
+// and "COM¹ . log" are all devices.
 func isWindowsReservedName(name string) bool {
-	stem := strings.ToUpper(name)
+	stem := name
 	if i := strings.IndexByte(stem, '.'); i >= 0 {
 		stem = stem[:i]
 	}
-	// Windows ignores spaces between the device name and the extension, so
-	// "CON .txt" is CON too.
-	stem = strings.TrimRight(stem, " ")
-	switch stem {
-	case "CON", "PRN", "AUX", "NUL":
-		return true
-	}
-	// COM and LPT take one digit, 0 to 9, or one of the superscripts ¹ ² ³,
-	// which Windows treats as the same ports.
-	for _, prefix := range []string{"COM", "LPT"} {
-		if rest, ok := strings.CutPrefix(stem, prefix); ok {
-			switch rest {
-			case "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
-				return true
-			}
-		}
-	}
-	return false
+	stem = strings.TrimRight(stem, " .")
+	return windowsReservedNames[strings.ToUpper(stem)]
 }
 
 // truncateFilename shortens name to at most max bytes, keeping the extension

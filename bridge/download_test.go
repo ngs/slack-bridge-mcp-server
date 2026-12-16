@@ -722,3 +722,64 @@ func TestFileIDFromURL(t *testing.T) {
 		}
 	}
 }
+
+// Every device name Windows reserves, in every form Windows still reads as
+// that device — any case, with an extension or several, with spaces or dots
+// before the extension, reached directly or only by shortening a long name —
+// comes out prefixed, and names that merely look like one are left alone.
+func TestSanitizeFilenameNeverReturnsAWindowsDeviceName(t *testing.T) {
+	devices := []string{"CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL"}
+	for _, port := range []string{"COM", "LPT"} {
+		for _, n := range []string{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³"} {
+			devices = append(devices, port+n)
+		}
+	}
+	forms := map[string]func(d string) string{
+		"bare":                    func(d string) string { return d },
+		"lower case":              func(d string) string { return strings.ToLower(d) },
+		"mixed case":              func(d string) string { return strings.ToUpper(d[:1]) + strings.ToLower(d[1:]) },
+		"extension":               func(d string) string { return d + ".txt" },
+		"two extensions":          func(d string) string { return d + ".tar.gz" },
+		"space before extension":  func(d string) string { return d + " .txt" },
+		"dots before extension":   func(d string) string { return d + "...txt" },
+		"trailing dot and space":  func(d string) string { return d + ". " },
+		"leading dot and space":   func(d string) string { return ". " + d },
+		"leading spaces":          func(d string) string { return "   " + d + ".log" },
+		"shortened into it":       func(d string) string { return d + strings.Repeat(" ", 250) + "x.txt" },
+		"shortened, dots":         func(d string) string { return d + strings.Repeat(".", 250) + "x.log" },
+		"shortened, no extension": func(d string) string { return d + strings.Repeat(" ", 250) + "x" },
+		"windows path in front":   func(d string) string { return `C:\Users\me\` + d + ".txt" },
+		"unix path in front":      func(d string) string { return "/tmp/" + d + ".txt" },
+		"long extension, shortened": func(d string) string {
+			return d + strings.Repeat(" ", 250) + "x.abcdefghijklmnopq"
+		},
+	}
+	for _, d := range devices {
+		for form, build := range forms {
+			in := build(d)
+			got := SanitizeFilename(in)
+			if isWindowsReservedName(got) {
+				t.Errorf("%s, %s: SanitizeFilename(%q) = %q, a Windows device name", d, form, in, got)
+			}
+			if len(got) > maxFilenameBytes {
+				t.Errorf("%s, %s: SanitizeFilename(%q) = %d bytes, over the cap", d, form, in, len(got))
+			}
+			if strings.HasSuffix(got, ".") || strings.HasSuffix(got, " ") || strings.HasPrefix(got, " ") {
+				t.Errorf("%s, %s: SanitizeFilename(%q) = %q, which starts with a space or ends in a dot or space", d, form, in, got)
+			}
+		}
+	}
+
+	notDevices := []string{"CONSOLE.txt", "COM10", "LPT", "COM", "NULL.txt", "CON_.txt", "AUXILIARY", "PRN1", "xCON.txt", "COM1a.log"}
+	for _, in := range notDevices {
+		if got := SanitizeFilename(in); got != in {
+			t.Errorf("SanitizeFilename(%q) = %q, want it left alone", in, got)
+		}
+	}
+
+	for in, want := range map[string]string{"con.txt": "_con.txt", "CONIN$": "_CONIN$", "Com³.Log": "_Com³.Log", "NUL.tar.gz": "_NUL.tar.gz"} {
+		if got := SanitizeFilename(in); got != want {
+			t.Errorf("SanitizeFilename(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
