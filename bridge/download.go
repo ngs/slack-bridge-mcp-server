@@ -30,16 +30,26 @@ const MaxDownloadBytes int64 = 50 << 20
 // before a request is made, so the token cannot be steered to another server.
 const SlackFileHost = "files.slack.com"
 
+// SlackSafeFileHost is where Slack redirects the download of some files, seen
+// with a PDF, to a URL under safeFilePath whose query stands in for the token.
+// Slack does not document it; it was observed in December 2026. The redirect is
+// followed, without the token.
+const SlackSafeFileHost = "slack-files.com"
+
+// safeFilePath is the start of every path followed on SlackSafeFileHost.
+const safeFilePath = "/files-pri-safe/"
+
 // maxFilenameBytes bounds the saved file's name. Most file systems allow 255
 // bytes for a name; staying below that leaves room for the -N suffix added
 // when the name is already taken.
 const maxFilenameBytes = 200
 
 // ErrNotTheFile reports that Slack answered with something other than the
-// attachment — a login page, or a redirect towards one. That is what Slack does
-// when the app was installed without the files:read scope, so it is its own
-// error rather than an HTML file saved under the attachment's name.
-var ErrNotTheFile = errors.New("slack answered with a web page instead of the file")
+// attachment — a login page, or a redirect that is not followed. Slack does
+// that when the app was installed without the files:read scope, though not only
+// then, so it is its own error rather than an HTML file saved under the
+// attachment's name, and it does not say why.
+var ErrNotTheFile = errors.New("slack did not answer with the file")
 
 // FileDownloader fetches an attachment the bridge can see. Like FileUploader it
 // is reached by type assertion, so implementations of API from outside this
@@ -80,6 +90,29 @@ type DownloadResult struct {
 	Mimetype string `json:"mimetype,omitempty"`
 }
 
+// sameHost reports whether two host names are the same, ignoring the case of
+// ASCII letters only. strings.EqualFold and strings.ToLower also fold some
+// other characters into ASCII letters, and a name holding one of those is a
+// different domain, so a host that is not all ASCII matches nothing.
+func sameHost(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] >= utf8.RuneSelf || b[i] >= utf8.RuneSelf || asciiLower(a[i]) != asciiLower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
+
 // CheckDownloadURL accepts only an https URL on files.slack.com with nothing
 // unusual about it — no credentials, no other port. It is the gate between a
 // caller-supplied string and a request that carries the bot token.
@@ -94,13 +127,43 @@ func CheckDownloadURL(raw string) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("a URL carrying credentials is not downloaded")
 	}
-	if !strings.EqualFold(u.Hostname(), SlackFileHost) {
+	if !sameHost(u.Hostname(), SlackFileHost) {
 		return nil, fmt.Errorf("only URLs on %s are downloaded, so the bot token goes nowhere else; this one is on %q", SlackFileHost, u.Hostname())
 	}
 	if p := u.Port(); p != "" && p != "443" {
 		return nil, fmt.Errorf("only the standard https port is used, not %s", p)
 	}
 	return u, nil
+}
+
+// checkSafeRedirect accepts only the one redirect off files.slack.com that leads
+// to the file: https, exactly slack-files.com, nothing unusual about the URL,
+// and a path that stays under safeFilePath. Everything else, the login page
+// included, is refused. Its errors name the host and never the query.
+func checkSafeRedirect(u *url.URL) error {
+	refuse := func(why string) error {
+		return fmt.Errorf("%w: it redirected to %s, %s", ErrNotTheFile, u.Host, why)
+	}
+	if u.Hostname() == "" {
+		return fmt.Errorf("%w: it redirected to a URL without a host", ErrNotTheFile)
+	}
+	if !sameHost(u.Hostname(), SlackSafeFileHost) {
+		return fmt.Errorf("%w: it redirected to %s", ErrNotTheFile, u.Host)
+	}
+	if u.Scheme != "https" {
+		return refuse("but not over https")
+	}
+	if u.User != nil {
+		return refuse("with credentials in the URL")
+	}
+	if p := u.Port(); p != "" && p != "443" {
+		return refuse("which is not the standard https port")
+	}
+	// u.Path is decoded, so an escaped ".." is caught here too.
+	if !strings.HasPrefix(u.Path, safeFilePath) || path.Clean(u.Path) != u.Path || strings.Contains(u.Path, `\`) {
+		return refuse("but not to a file under " + safeFilePath)
+	}
+	return nil
 }
 
 // SanitizeFilename turns a name Slack reported — which the person who uploaded
@@ -265,6 +328,9 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 	}
 
 	var meta File
+	// lookedUp is set once files.info has answered. It needs files:read just as
+	// the download does, so after that a missing scope explains nothing.
+	lookedUp := false
 	rawURL := req.URL
 	if req.FileID != "" {
 		meta, err = downloader.FileInfo(ctx, req.FileID)
@@ -274,6 +340,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 			}
 			return DownloadResult{}, err
 		}
+		lookedUp = true
 		if meta.URLPrivate == "" {
 			return DownloadResult{}, fmt.Errorf("slack reported no download URL for file %s", req.FileID)
 		}
@@ -351,7 +418,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 	}
 	if err != nil {
 		if errors.Is(err, ErrNotTheFile) {
-			return DownloadResult{}, fmt.Errorf("%w; the app is probably missing the files:read bot scope — add it and reinstall the app", err)
+			return DownloadResult{}, fmt.Errorf("%w; %s", err, notTheFileHint(lookedUp))
 		}
 		return DownloadResult{}, err
 	}
@@ -368,6 +435,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		// also when the login page comes back — the verdict stands.
 		if id := fileIDFromURL(rawURL); id != "" {
 			if info, err := downloader.FileInfo(ctx, id); err == nil {
+				lookedUp = true
 				meta.Mimetype = info.Mimetype
 				if info.Name != "" {
 					rawName = info.Name
@@ -376,7 +444,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 	}
 	if isLoginPage() {
-		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
+		return DownloadResult{}, fmt.Errorf("%w: it sent a web page (%s); %s", ErrNotTheFile, describeType(fetched.ContentType), notTheFileHint(lookedUp))
 	}
 
 	finalName, err := publish(root, partName, name)
@@ -398,6 +466,16 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 	}
 	return DownloadResult{Path: final, Name: filepath.Base(final), Size: fetched.Size, Mimetype: mimetype}, nil
+}
+
+// notTheFileHint is what an ErrNotTheFile is reported with: a missing
+// files:read as one possible reason, unless files.info has answered and so
+// ruled it out.
+func notTheFileHint(lookedUp bool) string {
+	if lookedUp {
+		return "files.info found the file, so a missing scope is not the reason"
+	}
+	return "one possible reason is that the app is missing the files:read bot scope — if it is, add it and reinstall the app"
 }
 
 // filenameFromURL takes the last element of a url_private's path, which is the
@@ -522,28 +600,62 @@ func describeType(contentType string) string {
 // errTooLarge marks a body that ran past the limit.
 var errTooLarge = errors.New("the file is over the download limit")
 
+// withoutQuery takes the URL net/http puts in front of its errors back out, and
+// removes everything after the first "?" in what is left. The query of a URL
+// Slack redirects to can stand in for a credential, and an error is shown to the
+// session. errors.Is still finds what the error wraps.
+func withoutQuery(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	// A Location header net/http cannot parse is quoted inside the error
+	// itself. Where its query ends cannot be told reliably, so the rest of the
+	// text goes with it.
+	if text, _, found := strings.Cut(err.Error(), "?"); found {
+		return &redactedError{text: text + "?[query removed]", err: err}
+	}
+	return err
+}
+
+// redactedError is err under a text that is safe to show.
+type redactedError struct {
+	text string
+	err  error
+}
+
+func (e *redactedError) Error() string { return e.text }
+func (e *redactedError) Unwrap() error { return e.err }
+
 // fetchPrivateFile GETs rawURL with the token as a bearer credential and copies
 // at most limit bytes of a 200 answer to dst.
 //
-// It follows a redirect only within the original host and scheme. Slack sends a request
-// it will not serve towards its login page on another host; following it would
-// save that page as the file, and Go's client would at best drop the token on
-// the way, so the redirect is stopped here and reported as ErrNotTheFile.
+// With the token it follows a redirect only within the original host and
+// scheme. Of the redirects to another host, the one checkSafeRedirect accepts is
+// fetched by a separate request that carries no token. Any other is not
+// followed: Slack sends a request it will not serve towards its login page, and
+// following that would save the page as the file, so it is reported as
+// ErrNotTheFile.
 func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token string, dst io.Writer, limit int64) (FetchedFile, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return FetchedFile{}, err
+		return FetchedFile{}, withoutQuery(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	host, scheme := req.URL.Host, req.URL.Scheme
+	var safe *url.URL
 	bounded := *client
 	bounded.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if !strings.EqualFold(r.URL.Host, host) {
-			return fmt.Errorf("%w: it redirected to %s", ErrNotTheFile, r.URL.Host)
+		if !sameHost(r.URL.Host, host) {
+			if err := checkSafeRedirect(r.URL); err != nil {
+				return err
+			}
+			safe = r.URL
+			return http.ErrUseLastResponse
 		}
 		// Go keeps the Authorization header on a same-host redirect, so a
 		// change of scheme would send the token in the clear over http.
@@ -558,10 +670,43 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 
 	resp, err := bounded.Do(req)
 	if err != nil {
-		return FetchedFile{}, err
+		return FetchedFile{}, withoutQuery(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if safe != nil {
+		return fetchSafeFile(ctx, client, safe, dst, limit)
+	}
+	return copyFile(resp, dst, limit)
+}
+
+// fetchSafeFile GETs a URL checkSafeRedirect accepted. The request and the
+// client are new ones, so neither the token nor a cookie can come along, and no
+// further redirect is followed.
+func fetchSafeFile(ctx context.Context, client *http.Client, u *url.URL, dst io.Writer, limit int64) (FetchedFile, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return FetchedFile{}, withoutQuery(err)
+	}
+	bare := &http.Client{
+		Transport:     client.Transport,
+		Timeout:       client.Timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	resp, err := bare.Do(req)
+	if err != nil {
+		return FetchedFile{}, withoutQuery(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return FetchedFile{}, fmt.Errorf("%w: it redirected to %s, which answered %s instead of the file", ErrNotTheFile, u.Host, resp.Status)
+	}
+	return copyFile(resp, dst, limit)
+}
+
+// copyFile copies at most limit bytes of a 200 answer to dst.
+func copyFile(resp *http.Response, dst io.Writer, limit int64) (FetchedFile, error) {
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return FetchedFile{}, fmt.Errorf("the file URL answered %s", resp.Status)

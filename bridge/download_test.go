@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +95,9 @@ func TestCheckDownloadURL(t *testing.T) {
 		"credentials":          {"https://user:pass@files.slack.com/a.png", false},
 		"credentials to steer": {"https://files.slack.com@attacker.example/a.png", false},
 		"other port":           {"https://files.slack.com:8443/a.png", false},
+		"U+017F for s":         {"https://files.\u017flack.com/files-pri/T0-F0/a.png", false},
+		"U+017F, escaped":      {"https://files.%C5%BFlack.com/files-pri/T0-F0/a.png", false},
+		"U+212A for k":         {"https://files.slac\u212a.com/files-pri/T0-F0/a.png", false},
 		"no scheme":            {"files.slack.com/a.png", false},
 		"empty":                {"", false},
 	}
@@ -243,7 +249,7 @@ func TestDownloadDefaultsToANewTemporaryDirectory(t *testing.T) {
 }
 
 // A login page is what Slack sends without files:read. It is not saved under
-// the attachment's name; the error says what is missing.
+// the attachment's name; the error names the scope as a possible reason.
 func TestDownloadRefusesALoginPage(t *testing.T) {
 	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
 		testFileURL: {contentType: "text/html; charset=utf-8", body: "<!DOCTYPE html><html><title>Slack</title></html>"},
@@ -261,7 +267,7 @@ func TestDownloadRefusesALoginPage(t *testing.T) {
 }
 
 // A redirect away from files.slack.com, reported by the connection, gets the
-// same explanation.
+// same explanation, and keeps the host it went to.
 func TestDownloadExplainsARedirectAway(t *testing.T) {
 	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
 		testFileURL: {err: fmt.Errorf("%w: it redirected to slack.com", ErrNotTheFile)},
@@ -279,6 +285,39 @@ func TestDownloadExplainsARedirectAway(t *testing.T) {
 }
 
 // Everything wrong with the request is answered before connecting.
+// Once files.info has answered, the app has files:read, so the error must not
+// send anybody off to add it.
+func TestDownloadDoesNotBlameTheScopeAfterFileInfoAnswered(t *testing.T) {
+	info := map[string]File{"F0FILE": {Name: "report.pdf", Mimetype: "application/pdf", URLPrivate: testFileURL}}
+	login := servedFile{contentType: "text/html", body: "<!DOCTYPE html><html></html>"}
+	redirect := servedFile{err: fmt.Errorf("%w: it redirected to slack.com", ErrNotTheFile)}
+	cases := map[string]struct {
+		req    DownloadRequest
+		served servedFile
+		want   string
+	}{
+		"redirect, by file_id":              {DownloadRequest{FileID: "F0FILE"}, redirect, "slack.com"},
+		"login page, by file_id":            {DownloadRequest{FileID: "F0FILE"}, login, "text/html"},
+		"login page, by url then looked up": {DownloadRequest{URL: testFileURL}, login, "text/html"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			api := &downloadingAPI{fakeAPI: &fakeAPI{}, infos: info, files: map[string]servedFile{testFileURL: tc.served}}
+			b := newUploadBridge(t, api)
+			req := tc.req
+			req.Dir = t.TempDir()
+
+			_, err := b.Download(context.Background(), req)
+			if !errors.Is(err, ErrNotTheFile) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Download() error = %v, want ErrNotTheFile mentioning %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "files:read") {
+				t.Errorf("Download() error = %q, which blames a scope the app has", err)
+			}
+		})
+	}
+}
+
 func TestDownloadRejectsBadRequestsBeforeConnecting(t *testing.T) {
 	notADir := writeTemp(t, "f.txt", "x")
 	cases := map[string]struct {
@@ -494,6 +533,355 @@ func TestFetchPrivateFileReportsANon200Answer(t *testing.T) {
 	_, err := fetchPrivateFile(context.Background(), srv.Client(), srv.URL+"/f", "t", io.Discard, 10)
 	if err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("fetchPrivateFile() error = %v, want the 403 reported", err)
+	}
+}
+
+func TestCheckSafeRedirect(t *testing.T) {
+	cases := map[string]struct {
+		url string
+		ok  bool
+	}{
+		"safe file":             {"https://slack-files.com/files-pri-safe/T0TEAM-F0FILEID/report.pdf?c=x", true},
+		"upper-case host":       {"https://SLACK-FILES.COM/files-pri-safe/T0TEAM-F0FILEID/report.pdf", true},
+		"explicit 443":          {"https://slack-files.com:443/files-pri-safe/T0TEAM-F0FILEID/report.pdf", true},
+		"escaped name":          {"https://slack-files.com/files-pri-safe/T0TEAM-F0FILEID/my%20report.pdf", true},
+		"dots in the name":      {"https://slack-files.com/files-pri-safe/T0TEAM-F0FILEID/a..b.pdf", true},
+		"another path":          {"https://slack-files.com/T0TEAM-F0FILEID-abc", false},
+		"only the prefix":       {"https://slack-files.com/files-pri-safe/", false},
+		"path that extends it":  {"https://slack-files.com/files-pri-safely/a.pdf", false},
+		"climbing out":          {"https://slack-files.com/files-pri-safe/../signin", false},
+		"climbing out, escaped": {"https://slack-files.com/files-pri-safe/%2e%2e/signin", false},
+		"climbing, escaped /":   {"https://slack-files.com/files-pri-safe/..%2Fsignin", false},
+		"climbing, backslash":   {`https://slack-files.com/files-pri-safe/..%5Csignin`, false},
+		"lookalike prefix":      {"https://evil-slack-files.com/files-pri-safe/a.pdf", false},
+		"lookalike suffix":      {"https://slack-files.com.evil.example/files-pri-safe/a.pdf", false},
+		"subdomain":             {"https://x.slack-files.com/files-pri-safe/a.pdf", false},
+		"http":                  {"http://slack-files.com/files-pri-safe/a.pdf", false},
+		"credentials":           {"https://user:pass@slack-files.com/files-pri-safe/a.pdf", false},
+		"credentials to steer":  {"https://slack-files.com@evil.example/files-pri-safe/a.pdf", false},
+		"other port":            {"https://slack-files.com:8443/files-pri-safe/a.pdf", false},
+		"login page":            {"https://slack.com/signin", false},
+		"U+017F for s":          {"https://\u017flack-files.com/files-pri-safe/a.pdf", false},
+		"U+212A for k":          {"https://slac\u212a-files.com/files-pri-safe/a.pdf", false},
+		"no host":               {"https:///files-pri-safe/a.pdf", false},
+		"safe path, wrong host": {"https://slack.com/files-pri-safe/a.pdf", false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			u, err := url.Parse(tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = checkSafeRedirect(u)
+			if (err == nil) != tc.ok {
+				t.Errorf("checkSafeRedirect(%q) error = %v, want ok=%v", tc.url, err, tc.ok)
+			}
+			if err != nil && !errors.Is(err, ErrNotTheFile) {
+				t.Errorf("checkSafeRedirect(%q) error = %v, want ErrNotTheFile", tc.url, err)
+			}
+		})
+	}
+}
+
+const (
+	testPDFURL  = "https://files.slack.com/files-pri/T0TEAM-F0FILEID/report.pdf"
+	testSafeURL = "https://slack-files.com/files-pri-safe/T0TEAM-F0FILEID/report.pdf?c=c-value"
+)
+
+// slackHosts stands in for every host a download could reach. Whatever address
+// a request is for, it lands on one local TLS server, which answers by Host, so
+// nothing here touches the network.
+type slackHosts struct {
+	client *http.Client
+	mu     sync.Mutex
+	seen   []*http.Request
+}
+
+func newSlackHosts(t *testing.T, handlers map[string]http.HandlerFunc) *slackHosts {
+	t.Helper()
+	h := &slackHosts{}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.mu.Lock()
+		h.seen = append(h.seen, r)
+		h.mu.Unlock()
+		if handler, ok := handlers[r.Host]; ok {
+			handler(w, r)
+			return
+		}
+		http.Error(w, "no such host here", http.StatusTeapot)
+	}))
+	t.Cleanup(srv.Close)
+
+	transport := srv.Client().Transport.(*http.Transport).Clone()
+	// The test server's certificate is for example.com.
+	transport.TLSClientConfig.ServerName = "example.com"
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+	}
+	h.client = &http.Client{Transport: transport}
+	return h
+}
+
+// to returns the requests that were made to host.
+func (h *slackHosts) to(host string) []*http.Request {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []*http.Request
+	for _, r := range h.seen {
+		if r.Host == host {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// all returns every request that was made.
+func (h *slackHosts) all() []*http.Request {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]*http.Request(nil), h.seen...)
+}
+
+func redirectTo(location string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", location)
+		w.WriteHeader(http.StatusFound)
+	}
+}
+
+func serve(contentType, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		_, _ = io.WriteString(w, body)
+	}
+}
+
+// connectionAPI is a fakeAPI whose downloads go through a real webAPI.
+type connectionAPI struct {
+	*fakeAPI
+	web *webAPI
+}
+
+func (c *connectionAPI) FileInfo(context.Context, string) (File, error) {
+	return File{}, errors.New("files.info: not in this test")
+}
+
+func (c *connectionAPI) DownloadFile(ctx context.Context, rawURL string, dst io.Writer, limit int64) (FetchedFile, error) {
+	return c.web.DownloadFile(ctx, rawURL, dst, limit)
+}
+
+// Slack redirects some files to slack-files.com. The file is saved from there,
+// and the request that fetches it carries neither the token nor a cookie.
+func TestDownloadFollowsTheSafeRedirectWithoutTheToken(t *testing.T) {
+	hosts := newSlackHosts(t, map[string]http.HandlerFunc{
+		"files.slack.com": redirectTo(testSafeURL),
+		"slack-files.com": serve("application/pdf", "%PDF-1.7"),
+	})
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{testPDFURL, testSafeURL} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jar.SetCookies(u, []*http.Cookie{{Name: "d", Value: "session", Path: "/"}})
+	}
+	hosts.client.Jar = jar
+	b := newUploadBridge(t, &connectionAPI{fakeAPI: &fakeAPI{}, web: &webAPI{token: "xoxb-secret", httpClient: hosts.client}})
+
+	got, err := b.Download(context.Background(), DownloadRequest{URL: testPDFURL, Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Download() error = %v", err)
+	}
+	if got.Name != "report.pdf" || got.Mimetype != "application/pdf" || got.Size != 8 {
+		t.Errorf("Download() = %+v, want report.pdf, 8 bytes of application/pdf", got)
+	}
+	if raw, _ := os.ReadFile(got.Path); string(raw) != "%PDF-1.7" {
+		t.Errorf("saved %q, want the PDF", raw)
+	}
+
+	first, second := hosts.to("files.slack.com"), hosts.to("slack-files.com")
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("made %d requests to files.slack.com and %d to slack-files.com, want one each", len(first), len(second))
+	}
+	if first[0].Header.Get("Authorization") != "Bearer xoxb-secret" {
+		t.Error("the request to files.slack.com did not carry the token")
+	}
+	for _, header := range []string{"Authorization", "Cookie", "Referer"} {
+		if v := second[0].Header.Get(header); v != "" {
+			t.Errorf("the request to slack-files.com carried %s: %q", header, v)
+		}
+	}
+	if second[0].URL.RawQuery != "c=c-value" {
+		t.Errorf("the request to slack-files.com had query %q, want the one Slack gave", second[0].URL.RawQuery)
+	}
+}
+
+// Host names are compared as ASCII. A name holding a character that merely
+// case-folds to an ASCII letter is another domain, whether it is passed in or
+// redirected to, so no request goes there.
+func TestDownloadContactsNoHostThatOnlyFoldsToSlacks(t *testing.T) {
+	names := map[string]struct{ files, safe string }{
+		"U+017F": {"files.\u017flack.com", "\u017flack-files.com"},
+		"U+212A": {"files.slac\u212a.com", "slac\u212a-files.com"},
+	}
+	for name, host := range names {
+		cases := map[string]struct {
+			url, location string
+			requests      int
+		}{
+			"passed in":                   {"https://" + host.files + "/files-pri/T0TEAM-F0FILEID/report.pdf", "", 0},
+			"redirect like the same host": {testPDFURL, "https://" + host.files + "/files-pri/T0TEAM-F0FILEID/report.pdf", 1},
+			"redirect like the safe host": {testPDFURL, "https://" + host.safe + "/files-pri-safe/T0TEAM-F0FILEID/report.pdf", 1},
+		}
+		for way, tc := range cases {
+			t.Run(name+", "+way, func(t *testing.T) {
+				hosts := newSlackHosts(t, map[string]http.HandlerFunc{"files.slack.com": redirectTo(tc.location)})
+				web := &webAPI{token: "xoxb-secret", httpClient: hosts.client}
+
+				_, err := web.DownloadFile(context.Background(), tc.url, io.Discard, 100)
+				if err == nil {
+					t.Fatal("DownloadFile() succeeded, want the host refused")
+				}
+				if tc.requests > 0 && !errors.Is(err, ErrNotTheFile) {
+					t.Errorf("DownloadFile() error = %v, want ErrNotTheFile", err)
+				}
+				if strings.Contains(err.Error(), "xoxb-secret") {
+					t.Errorf("error %q carries the token", err)
+				}
+				if got := len(hosts.to("files.slack.com")); got != tc.requests {
+					t.Errorf("made %d requests to files.slack.com, want %d", got, tc.requests)
+				}
+				for _, r := range hosts.all() {
+					if r.Host != "files.slack.com" {
+						t.Errorf("made a request to %s, with Authorization set: %v", r.Host, r.Header.Get("Authorization") != "")
+					}
+				}
+			})
+		}
+	}
+}
+
+// What goes wrong around the safe redirect saves nothing, not even a partial
+// file, contacts no host it should not, and keeps the token and the query out
+// of the error.
+func TestDownloadAroundTheSafeRedirectFailsCleanly(t *testing.T) {
+	cases := map[string]struct {
+		first, second http.HandlerFunc
+		notTheFile    bool
+		want          string
+		wantSecond    int
+	}{
+		"redirected again, to the login page": {
+			redirectTo(testSafeURL), redirectTo("https://slack.com/signin?c=c-value"), true, "slack-files.com", 1,
+		},
+		"redirected again, on the same host": {
+			redirectTo(testSafeURL), redirectTo(testSafeURL), true, "slack-files.com", 1,
+		},
+		"a web page under a PDF's name": {
+			redirectTo(testSafeURL), serve("text/html; charset=utf-8", "<!DOCTYPE html><html></html>"), true, "text/html", 1,
+		},
+		"refused by the second host": {
+			redirectTo(testSafeURL), func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) }, false, "403", 1,
+		},
+		"second host breaks the connection": {
+			redirectTo(testSafeURL), func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, false, "", 1,
+		},
+		"redirect to the login page": {
+			redirectTo("https://slack.com/signin?c=c-value"), nil, true, "slack.com", 0,
+		},
+		"redirect to another path on slack-files.com": {
+			redirectTo("https://slack-files.com/T0TEAM-F0FILEID-abc?c=c-value"), nil, true, "slack-files.com", 0,
+		},
+		"redirect to a URL without a host": {
+			redirectTo("https:///a.pdf?c=c-value"), nil, true, "without a host", 0,
+		},
+		"redirect to slack-files.com over http": {
+			redirectTo("http://slack-files.com/files-pri-safe/a.pdf?c=c-value"), nil, true, "https", 0,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			hosts := newSlackHosts(t, map[string]http.HandlerFunc{"files.slack.com": tc.first, "slack-files.com": tc.second})
+			b := newUploadBridge(t, &connectionAPI{fakeAPI: &fakeAPI{}, web: &webAPI{token: "xoxb-secret", httpClient: hosts.client}})
+			dir := t.TempDir()
+
+			_, err := b.Download(context.Background(), DownloadRequest{URL: testPDFURL, Dir: dir})
+			if err == nil || errors.Is(err, ErrNotTheFile) != tc.notTheFile || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Download() error = %v, want one mentioning %q with ErrNotTheFile=%v", err, tc.want, tc.notTheFile)
+			}
+			if strings.Contains(err.Error(), "xoxb-secret") || strings.Contains(err.Error(), "c-value") {
+				t.Errorf("error %q carries a secret", err)
+			}
+			if names := dirEntries(t, dir); len(names) != 0 {
+				t.Errorf("dir holds %v after a failed download, want nothing", names)
+			}
+			if got := len(hosts.to("slack-files.com")); got != tc.wantSecond {
+				t.Errorf("made %d requests to slack-files.com, want %d", got, tc.wantSecond)
+			}
+			if got := len(hosts.to("slack.com")); got != 0 {
+				t.Errorf("made %d requests to slack.com, want none", got)
+			}
+		})
+	}
+}
+
+// The limit holds for the file behind the redirect as it does for one served
+// directly.
+func TestFetchPrivateFileEnforcesTheLimitAfterTheSafeRedirect(t *testing.T) {
+	for name, declared := range map[string]bool{"declared length": true, "streamed": false} {
+		t.Run(name, func(t *testing.T) {
+			hosts := newSlackHosts(t, map[string]http.HandlerFunc{
+				"files.slack.com": redirectTo(testSafeURL),
+				"slack-files.com": func(w http.ResponseWriter, _ *http.Request) {
+					if !declared {
+						w.(http.Flusher).Flush()
+					}
+					_, _ = io.WriteString(w, strings.Repeat("x", 11))
+				},
+			})
+			_, err := fetchPrivateFile(context.Background(), hosts.client, testPDFURL, "t", io.Discard, 10)
+			if !errors.Is(err, errTooLarge) {
+				t.Fatalf("fetchPrivateFile() error = %v, want errTooLarge", err)
+			}
+		})
+	}
+}
+
+// The query of a URL Slack redirects to can stand in for a credential, and
+// net/http quotes URLs in its errors. None of them reaches the caller, and what
+// the error wraps is still found.
+func TestFetchPrivateFileKeepsQueriesOutOfErrors(t *testing.T) {
+	const secret = "c-value"
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := map[string]struct {
+		ctx     context.Context
+		handler http.HandlerFunc
+		want    error
+	}{
+		"refused redirect":     {context.Background(), redirectTo("https://elsewhere.example/a.pdf?c=" + secret), ErrNotTheFile},
+		"unparseable redirect": {context.Background(), redirectTo("https://elsewhere.example/%zz?c=" + secret), nil},
+		"cancelled":            {cancelled, redirectTo("/"), context.Canceled},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+
+			_, err := fetchPrivateFile(tc.ctx, srv.Client(), srv.URL+"/f.pdf?c="+secret, "xoxb-secret", io.Discard, 100)
+			if err == nil {
+				t.Fatal("fetchPrivateFile() succeeded, want an error")
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("fetchPrivateFile() error = %v, want it to wrap %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "xoxb-secret") {
+				t.Errorf("error %q carries a secret", err)
+			}
+		})
 	}
 }
 
