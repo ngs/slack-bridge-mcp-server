@@ -325,7 +325,9 @@ suffix rather than replacing what is there. Files over 50 MB are refused.
 metadata on the message whether or not the app has the scope, so delivery, the
 names, the sizes and the links all work without it; what changes is that Slack
 answers the download with a login page instead of the file. `slack_download`
-recognises that page, saves nothing, and fails with an error naming the scope.
+recognises that page, saves nothing, and fails with an error that names the
+scope as a possible reason — unless `files.info` has already answered for the
+file, which takes the same scope and so rules it out.
 Add it under **OAuth & Permissions** and reinstall the app if you want the
 session to be able to open what you send it. `permalink` opens the file in Slack
 and needs no token at all, which makes it the thing to quote back at you.

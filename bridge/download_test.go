@@ -243,7 +243,7 @@ func TestDownloadDefaultsToANewTemporaryDirectory(t *testing.T) {
 }
 
 // A login page is what Slack sends without files:read. It is not saved under
-// the attachment's name; the error says what is missing.
+// the attachment's name; the error names the scope as a possible reason.
 func TestDownloadRefusesALoginPage(t *testing.T) {
 	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
 		testFileURL: {contentType: "text/html; charset=utf-8", body: "<!DOCTYPE html><html><title>Slack</title></html>"},
@@ -261,7 +261,7 @@ func TestDownloadRefusesALoginPage(t *testing.T) {
 }
 
 // A redirect away from files.slack.com, reported by the connection, gets the
-// same explanation.
+// same explanation, and keeps the host it went to.
 func TestDownloadExplainsARedirectAway(t *testing.T) {
 	api := &downloadingAPI{fakeAPI: &fakeAPI{}, files: map[string]servedFile{
 		testFileURL: {err: fmt.Errorf("%w: it redirected to slack.com", ErrNotTheFile)},
@@ -279,6 +279,39 @@ func TestDownloadExplainsARedirectAway(t *testing.T) {
 }
 
 // Everything wrong with the request is answered before connecting.
+// Once files.info has answered, the app has files:read, so the error must not
+// send anybody off to add it.
+func TestDownloadDoesNotBlameTheScopeAfterFileInfoAnswered(t *testing.T) {
+	info := map[string]File{"F0FILE": {Name: "report.pdf", Mimetype: "application/pdf", URLPrivate: testFileURL}}
+	login := servedFile{contentType: "text/html", body: "<!DOCTYPE html><html></html>"}
+	redirect := servedFile{err: fmt.Errorf("%w: it redirected to slack.com", ErrNotTheFile)}
+	cases := map[string]struct {
+		req    DownloadRequest
+		served servedFile
+		want   string
+	}{
+		"redirect, by file_id":              {DownloadRequest{FileID: "F0FILE"}, redirect, "slack.com"},
+		"login page, by file_id":            {DownloadRequest{FileID: "F0FILE"}, login, "text/html"},
+		"login page, by url then looked up": {DownloadRequest{URL: testFileURL}, login, "text/html"},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			api := &downloadingAPI{fakeAPI: &fakeAPI{}, infos: info, files: map[string]servedFile{testFileURL: tc.served}}
+			b := newUploadBridge(t, api)
+			req := tc.req
+			req.Dir = t.TempDir()
+
+			_, err := b.Download(context.Background(), req)
+			if !errors.Is(err, ErrNotTheFile) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("Download() error = %v, want ErrNotTheFile mentioning %q", err, tc.want)
+			}
+			if strings.Contains(err.Error(), "files:read") {
+				t.Errorf("Download() error = %q, which blames a scope the app has", err)
+			}
+		})
+	}
+}
+
 func TestDownloadRejectsBadRequestsBeforeConnecting(t *testing.T) {
 	notADir := writeTemp(t, "f.txt", "x")
 	cases := map[string]struct {
@@ -494,6 +527,47 @@ func TestFetchPrivateFileReportsANon200Answer(t *testing.T) {
 	_, err := fetchPrivateFile(context.Background(), srv.Client(), srv.URL+"/f", "t", io.Discard, 10)
 	if err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("fetchPrivateFile() error = %v, want the 403 reported", err)
+	}
+}
+
+// The query of a URL Slack redirects to can stand in for a credential, and
+// net/http quotes URLs in its errors. None of them reaches the caller, and what
+// the error wraps is still found.
+func TestFetchPrivateFileKeepsQueriesOutOfErrors(t *testing.T) {
+	const secret = "c-value"
+	redirectTo := func(location string) http.HandlerFunc {
+		return func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", location)
+			w.WriteHeader(http.StatusFound)
+		}
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := map[string]struct {
+		ctx     context.Context
+		handler http.HandlerFunc
+		want    error
+	}{
+		"refused redirect":     {context.Background(), redirectTo("https://elsewhere.example/a.pdf?c=" + secret), ErrNotTheFile},
+		"unparseable redirect": {context.Background(), redirectTo("https://elsewhere.example/%zz?c=" + secret), nil},
+		"cancelled":            {cancelled, redirectTo("/"), context.Canceled},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(tc.handler)
+			t.Cleanup(srv.Close)
+
+			_, err := fetchPrivateFile(tc.ctx, srv.Client(), srv.URL+"/f.pdf?c="+secret, "xoxb-secret", io.Discard, 100)
+			if err == nil {
+				t.Fatal("fetchPrivateFile() succeeded, want an error")
+			}
+			if tc.want != nil && !errors.Is(err, tc.want) {
+				t.Errorf("fetchPrivateFile() error = %v, want it to wrap %v", err, tc.want)
+			}
+			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "xoxb-secret") {
+				t.Errorf("error %q carries a secret", err)
+			}
+		})
 	}
 }
 

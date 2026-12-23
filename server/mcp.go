@@ -38,7 +38,7 @@ A message may carry files: an attachment the owner sent, reported as metadata ra
 content. When they ask you about one, save it with slack_download, passing its url_private
 (or its id), and open the path it returns with your own file-reading tool. Do not fetch
 url_private yourself: it is not a public link, and the token it needs stays in this server.
-The download fails and says so if the app was installed without the files:read scope.
+The download needs the files:read scope; if it fails, the error says what is known about why.
 Only the owner reaches you. In the home channel everything they say is relayed; in any
 other channel, they open a conversation by mentioning you, and from then on everything they
 say in that thread reaches you without another mention. Nobody else's messages are relayed
@@ -226,7 +226,7 @@ func New(b *bridge.Bridge) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "slack_download",
 		Title:       "Save a Slack attachment to a local file",
-		Description: "Save a file the owner attached — given its url_private or its id from slack_wait or slack_history — to a local file, and return the file's absolute path, name, size and mimetype. To read an attachment, call this first and then open the returned path with your own file-reading tool; do not fetch url_private yourself, since it needs the bot token, which never leaves this server. Only URLs on files.slack.com are accepted. Files over 50 MB are refused. The file is saved under its own name, made safe for the file system, and never replaces an existing file. Needs the files:read bot scope; without it Slack answers with a login page, and the call fails and says so instead of saving it.",
+		Description: "Save a file the owner attached — given its url_private or its id from slack_wait or slack_history — to a local file, and return the file's absolute path, name, size and mimetype. To read an attachment, call this first and then open the returned path with your own file-reading tool; do not fetch url_private yourself, since it needs the bot token, which never leaves this server. Only URLs on files.slack.com are accepted. Files over 50 MB are refused. The file is saved under its own name, made safe for the file system, and never replaces an existing file. Needs the files:read bot scope; without it Slack answers with a login page, and the call fails instead of saving it. An error that names the scope gives it as one possible reason, not a finding.",
 		Annotations: &mcp.ToolAnnotations{OpenWorldHint: boolPtr(true), DestructiveHint: boolPtr(false)},
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args DownloadArgs) (*mcp.CallToolResult, bridge.DownloadResult, error) {
 		result, err := b.Download(ctx, bridge.DownloadRequest{URL: args.URL, FileID: args.FileID, Dir: args.Dir})

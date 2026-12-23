@@ -53,7 +53,7 @@ at [Generate the two tokens](#generate-the-two-tokens).
    | `reactions:read` | `reactions.get` for [`slack_reactions`](../README.md#reactions-come-back-too), and required by the `reaction_added` / `reaction_removed` subscriptions below |
    | `users:read` | `users.info`, which turns user IDs into names in [`slack_history`](../README.md#reading-the-channel) results. Optional: without it the tool falls back to raw IDs |
    | `app_mentions:read` | Required by the `app_mention` event subscription — Slack rejects a manifest, and the event subscription screen refuses the event, without it |
-   | `files:read` | Downloading an [attachment](../README.md#attachments) with `slack_download`, and `files.info` when it is given a `file_id`. Optional, and only for the download: Slack reports a message's files either way, so uploads are delivered with their names, sizes and links whether or not you add it — without it, `slack_download` gets a login page instead of the file and fails with an error naming the scope |
+   | `files:read` | Downloading an [attachment](../README.md#attachments) with `slack_download`, and `files.info` when it is given a `file_id`. Optional, and only for the download: Slack reports a message's files either way, so uploads are delivered with their names, sizes and links whether or not you add it — without it, `slack_download` gets a login page instead of the file and fails with an error naming the scope as a possible reason |
    | `files:write` | `files.getUploadURLExternal` and `files.completeUploadExternal`, for [`slack_upload`](../README.md#sending-files). Optional: without it that one tool fails with an error naming the scope |
 
    Nothing else is called. There is no user token, and the server never reads a
@@ -305,9 +305,13 @@ purpose, the last of these so the agent never reads its own replies back as new
 instructions. Uploads count as messages: a screenshot arrives with or without a
 caption.
 
-**The agent sees my screenshot but cannot open it.** The `files:read` scope is
-missing, so Slack answers `slack_download` with a login page rather than the
-file, and the tool fails with an error naming the scope. Add it under **OAuth & Permissions** and reinstall.
+**The agent sees my screenshot but cannot open it.** Most often the `files:read`
+scope is missing, so Slack answers `slack_download` with a login page rather than
+the file, and the tool fails with an error naming the scope as a possible reason.
+Add it under **OAuth & Permissions** and reinstall. If the app already has it,
+the error's other half — what Slack sent, or the host it redirected to — is the
+part to go on; passing `file_id` instead of `url` tells the two apart, since
+`files.info` needs the same scope.
 Everything else about the message — its caption, the file's name, type and size,
 and the `permalink` you can both open in Slack — works without the scope.
 

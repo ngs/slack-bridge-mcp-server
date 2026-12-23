@@ -36,10 +36,11 @@ const SlackFileHost = "files.slack.com"
 const maxFilenameBytes = 200
 
 // ErrNotTheFile reports that Slack answered with something other than the
-// attachment — a login page, or a redirect towards one. That is what Slack does
-// when the app was installed without the files:read scope, so it is its own
-// error rather than an HTML file saved under the attachment's name.
-var ErrNotTheFile = errors.New("slack answered with a web page instead of the file")
+// attachment — a login page, or a redirect that is not followed. Slack does
+// that when the app was installed without the files:read scope, though not only
+// then, so it is its own error rather than an HTML file saved under the
+// attachment's name, and it does not say why.
+var ErrNotTheFile = errors.New("slack did not answer with the file")
 
 // FileDownloader fetches an attachment the bridge can see. Like FileUploader it
 // is reached by type assertion, so implementations of API from outside this
@@ -265,6 +266,9 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 	}
 
 	var meta File
+	// lookedUp is set once files.info has answered. It needs files:read just as
+	// the download does, so after that a missing scope explains nothing.
+	lookedUp := false
 	rawURL := req.URL
 	if req.FileID != "" {
 		meta, err = downloader.FileInfo(ctx, req.FileID)
@@ -274,6 +278,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 			}
 			return DownloadResult{}, err
 		}
+		lookedUp = true
 		if meta.URLPrivate == "" {
 			return DownloadResult{}, fmt.Errorf("slack reported no download URL for file %s", req.FileID)
 		}
@@ -351,7 +356,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 	}
 	if err != nil {
 		if errors.Is(err, ErrNotTheFile) {
-			return DownloadResult{}, fmt.Errorf("%w; the app is probably missing the files:read bot scope — add it and reinstall the app", err)
+			return DownloadResult{}, fmt.Errorf("%w; %s", err, notTheFileHint(lookedUp))
 		}
 		return DownloadResult{}, err
 	}
@@ -368,6 +373,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		// also when the login page comes back — the verdict stands.
 		if id := fileIDFromURL(rawURL); id != "" {
 			if info, err := downloader.FileInfo(ctx, id); err == nil {
+				lookedUp = true
 				meta.Mimetype = info.Mimetype
 				if info.Name != "" {
 					rawName = info.Name
@@ -376,7 +382,7 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 	}
 	if isLoginPage() {
-		return DownloadResult{}, fmt.Errorf("%w (it sent %s); the app is probably missing the files:read bot scope — add it and reinstall the app", ErrNotTheFile, describeType(fetched.ContentType))
+		return DownloadResult{}, fmt.Errorf("%w: it sent a web page (%s); %s", ErrNotTheFile, describeType(fetched.ContentType), notTheFileHint(lookedUp))
 	}
 
 	finalName, err := publish(root, partName, name)
@@ -398,6 +404,16 @@ func (b *Bridge) Download(ctx context.Context, req DownloadRequest) (DownloadRes
 		}
 	}
 	return DownloadResult{Path: final, Name: filepath.Base(final), Size: fetched.Size, Mimetype: mimetype}, nil
+}
+
+// notTheFileHint is what an ErrNotTheFile is reported with: a missing
+// files:read as one possible reason, unless files.info has answered and so
+// ruled it out.
+func notTheFileHint(lookedUp bool) string {
+	if lookedUp {
+		return "files.info found the file, so a missing scope is not the reason"
+	}
+	return "one possible reason is that the app is missing the files:read bot scope — if it is, add it and reinstall the app"
 }
 
 // filenameFromURL takes the last element of a url_private's path, which is the
@@ -522,6 +538,31 @@ func describeType(contentType string) string {
 // errTooLarge marks a body that ran past the limit.
 var errTooLarge = errors.New("the file is over the download limit")
 
+// withoutQuery takes the URL net/http puts in its errors back out. The query of
+// a URL Slack redirects to can stand in for a credential, and an error is shown
+// to the session. errors.Is still finds what the error wraps.
+func withoutQuery(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+	// A Location header net/http cannot parse is quoted inside the error
+	// itself, so what is left is cut where a query would begin.
+	if text, _, found := strings.Cut(err.Error(), "?"); found {
+		return &redactedError{text: text + "?[query removed]", err: err}
+	}
+	return err
+}
+
+// redactedError is err under a text that is safe to show.
+type redactedError struct {
+	text string
+	err  error
+}
+
+func (e *redactedError) Error() string { return e.text }
+func (e *redactedError) Unwrap() error { return e.err }
+
 // fetchPrivateFile GETs rawURL with the token as a bearer credential and copies
 // at most limit bytes of a 200 answer to dst.
 //
@@ -535,7 +576,7 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return FetchedFile{}, err
+		return FetchedFile{}, withoutQuery(err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 
@@ -558,7 +599,7 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 
 	resp, err := bounded.Do(req)
 	if err != nil {
-		return FetchedFile{}, err
+		return FetchedFile{}, withoutQuery(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
