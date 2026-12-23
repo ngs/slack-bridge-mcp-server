@@ -313,10 +313,13 @@ the session a local path instead:
 The agent then opens that path with its own file-reading tool. The token never
 leaves the server: it is not in the result, not in any log, and the request that
 carries it goes only to `files.slack.com` — any other host is refused before a
-request is made, and a redirect away from it is not followed. Pass `file_id` (the
-`id` on each entry of `files`) instead of `url` and the server looks the file up
-with `files.info` first. `dir` names an existing directory to save into; left
-out, each download gets a new directory under the system temporary directory.
+request is made. Slack redirects some files, a PDF for one, to
+`https://slack-files.com/files-pri-safe/…`; that one redirect is followed, with a
+separate request that does not carry the token, and a redirect to any other host
+is not followed. Pass `file_id` (the `id` on each entry of `files`) instead of
+`url` and the server looks the file up with `files.info` first. `dir` names an
+existing directory to save into; left out, each download gets a new directory
+under the system temporary directory.
 The file keeps its own name, with path separators, control characters and
 anything Windows refuses taken out, and a name already taken gets a `-1`, `-2`
 suffix rather than replacing what is there. Files over 50 MB are refused.
@@ -635,8 +638,9 @@ the machine running the session, and set that session's tool permissions
 accordingly.
 
 Attachments are relayed as metadata. The bridge fetches a file only when the
-session calls `slack_download`, and then only from `files.slack.com`, so the bot
-token is never sent anywhere else and never handed to the session. What the
+session calls `slack_download`, and then only from `files.slack.com` or, without
+the token, from the `slack-files.com` address Slack redirects some files to. The
+bot token is never sent anywhere else and never handed to the session. What the
 download saves is external content, and deserves the same care as any other.
 
 Tokens are read from the environment and are never logged or written to the
