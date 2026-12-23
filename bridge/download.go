@@ -90,6 +90,29 @@ type DownloadResult struct {
 	Mimetype string `json:"mimetype,omitempty"`
 }
 
+// sameHost reports whether two host names are the same, ignoring the case of
+// ASCII letters only. strings.EqualFold and strings.ToLower also fold some
+// other characters into ASCII letters, and a name holding one of those is a
+// different domain, so a host that is not all ASCII matches nothing.
+func sameHost(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] >= utf8.RuneSelf || b[i] >= utf8.RuneSelf || asciiLower(a[i]) != asciiLower(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLower(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + 'a' - 'A'
+	}
+	return c
+}
+
 // CheckDownloadURL accepts only an https URL on files.slack.com with nothing
 // unusual about it — no credentials, no other port. It is the gate between a
 // caller-supplied string and a request that carries the bot token.
@@ -104,7 +127,7 @@ func CheckDownloadURL(raw string) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("a URL carrying credentials is not downloaded")
 	}
-	if !strings.EqualFold(u.Hostname(), SlackFileHost) {
+	if !sameHost(u.Hostname(), SlackFileHost) {
 		return nil, fmt.Errorf("only URLs on %s are downloaded, so the bot token goes nowhere else; this one is on %q", SlackFileHost, u.Hostname())
 	}
 	if p := u.Port(); p != "" && p != "443" {
@@ -121,7 +144,10 @@ func checkSafeRedirect(u *url.URL) error {
 	refuse := func(why string) error {
 		return fmt.Errorf("%w: it redirected to %s, %s", ErrNotTheFile, u.Host, why)
 	}
-	if !strings.EqualFold(u.Hostname(), SlackSafeFileHost) {
+	if u.Hostname() == "" {
+		return fmt.Errorf("%w: it redirected to a URL without a host", ErrNotTheFile)
+	}
+	if !sameHost(u.Hostname(), SlackSafeFileHost) {
 		return fmt.Errorf("%w: it redirected to %s", ErrNotTheFile, u.Host)
 	}
 	if u.Scheme != "https" {
@@ -574,16 +600,18 @@ func describeType(contentType string) string {
 // errTooLarge marks a body that ran past the limit.
 var errTooLarge = errors.New("the file is over the download limit")
 
-// withoutQuery takes the URL net/http puts in its errors back out. The query of
-// a URL Slack redirects to can stand in for a credential, and an error is shown
-// to the session. errors.Is still finds what the error wraps.
+// withoutQuery takes the URL net/http puts in front of its errors back out, and
+// removes everything after the first "?" in what is left. The query of a URL
+// Slack redirects to can stand in for a credential, and an error is shown to the
+// session. errors.Is still finds what the error wraps.
 func withoutQuery(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
 	}
 	// A Location header net/http cannot parse is quoted inside the error
-	// itself, so what is left is cut where a query would begin.
+	// itself. Where its query ends cannot be told reliably, so the rest of the
+	// text goes with it.
 	if text, _, found := strings.Cut(err.Error(), "?"); found {
 		return &redactedError{text: text + "?[query removed]", err: err}
 	}
@@ -622,7 +650,7 @@ func fetchPrivateFile(ctx context.Context, client *http.Client, rawURL, token st
 	var safe *url.URL
 	bounded := *client
 	bounded.CheckRedirect = func(r *http.Request, via []*http.Request) error {
-		if !strings.EqualFold(r.URL.Host, host) {
+		if !sameHost(r.URL.Host, host) {
 			if err := checkSafeRedirect(r.URL); err != nil {
 				return err
 			}

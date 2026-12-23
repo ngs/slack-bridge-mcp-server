@@ -95,6 +95,9 @@ func TestCheckDownloadURL(t *testing.T) {
 		"credentials":          {"https://user:pass@files.slack.com/a.png", false},
 		"credentials to steer": {"https://files.slack.com@attacker.example/a.png", false},
 		"other port":           {"https://files.slack.com:8443/a.png", false},
+		"U+017F for s":         {"https://files.\u017flack.com/files-pri/T0-F0/a.png", false},
+		"U+017F, escaped":      {"https://files.%C5%BFlack.com/files-pri/T0-F0/a.png", false},
+		"U+212A for k":         {"https://files.slac\u212a.com/files-pri/T0-F0/a.png", false},
 		"no scheme":            {"files.slack.com/a.png", false},
 		"empty":                {"", false},
 	}
@@ -558,6 +561,9 @@ func TestCheckSafeRedirect(t *testing.T) {
 		"credentials to steer":  {"https://slack-files.com@evil.example/files-pri-safe/a.pdf", false},
 		"other port":            {"https://slack-files.com:8443/files-pri-safe/a.pdf", false},
 		"login page":            {"https://slack.com/signin", false},
+		"U+017F for s":          {"https://\u017flack-files.com/files-pri-safe/a.pdf", false},
+		"U+212A for k":          {"https://slac\u212a-files.com/files-pri-safe/a.pdf", false},
+		"no host":               {"https:///files-pri-safe/a.pdf", false},
 		"safe path, wrong host": {"https://slack.com/files-pri-safe/a.pdf", false},
 	}
 	for name, tc := range cases {
@@ -627,6 +633,13 @@ func (h *slackHosts) to(host string) []*http.Request {
 		}
 	}
 	return out
+}
+
+// all returns every request that was made.
+func (h *slackHosts) all() []*http.Request {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]*http.Request(nil), h.seen...)
 }
 
 func redirectTo(location string) http.HandlerFunc {
@@ -706,6 +719,51 @@ func TestDownloadFollowsTheSafeRedirectWithoutTheToken(t *testing.T) {
 	}
 }
 
+// Host names are compared as ASCII. A name holding a character that merely
+// case-folds to an ASCII letter is another domain, whether it is passed in or
+// redirected to, so no request goes there.
+func TestDownloadContactsNoHostThatOnlyFoldsToSlacks(t *testing.T) {
+	names := map[string]struct{ files, safe string }{
+		"U+017F": {"files.\u017flack.com", "\u017flack-files.com"},
+		"U+212A": {"files.slac\u212a.com", "slac\u212a-files.com"},
+	}
+	for name, host := range names {
+		cases := map[string]struct {
+			url, location string
+			requests      int
+		}{
+			"passed in":                   {"https://" + host.files + "/files-pri/T0TEAM-F0FILEID/report.pdf", "", 0},
+			"redirect like the same host": {testPDFURL, "https://" + host.files + "/files-pri/T0TEAM-F0FILEID/report.pdf", 1},
+			"redirect like the safe host": {testPDFURL, "https://" + host.safe + "/files-pri-safe/T0TEAM-F0FILEID/report.pdf", 1},
+		}
+		for way, tc := range cases {
+			t.Run(name+", "+way, func(t *testing.T) {
+				hosts := newSlackHosts(t, map[string]http.HandlerFunc{"files.slack.com": redirectTo(tc.location)})
+				web := &webAPI{token: "xoxb-secret", httpClient: hosts.client}
+
+				_, err := web.DownloadFile(context.Background(), tc.url, io.Discard, 100)
+				if err == nil {
+					t.Fatal("DownloadFile() succeeded, want the host refused")
+				}
+				if tc.requests > 0 && !errors.Is(err, ErrNotTheFile) {
+					t.Errorf("DownloadFile() error = %v, want ErrNotTheFile", err)
+				}
+				if strings.Contains(err.Error(), "xoxb-secret") {
+					t.Errorf("error %q carries the token", err)
+				}
+				if got := len(hosts.to("files.slack.com")); got != tc.requests {
+					t.Errorf("made %d requests to files.slack.com, want %d", got, tc.requests)
+				}
+				for _, r := range hosts.all() {
+					if r.Host != "files.slack.com" {
+						t.Errorf("made a request to %s, with Authorization set: %v", r.Host, r.Header.Get("Authorization") != "")
+					}
+				}
+			})
+		}
+	}
+}
+
 // What goes wrong around the safe redirect saves nothing, not even a partial
 // file, contacts no host it should not, and keeps the token and the query out
 // of the error.
@@ -736,6 +794,9 @@ func TestDownloadAroundTheSafeRedirectFailsCleanly(t *testing.T) {
 		},
 		"redirect to another path on slack-files.com": {
 			redirectTo("https://slack-files.com/T0TEAM-F0FILEID-abc?c=c-value"), nil, true, "slack-files.com", 0,
+		},
+		"redirect to a URL without a host": {
+			redirectTo("https:///a.pdf?c=c-value"), nil, true, "without a host", 0,
 		},
 		"redirect to slack-files.com over http": {
 			redirectTo("http://slack-files.com/files-pri-safe/a.pdf?c=c-value"), nil, true, "https", 0,
