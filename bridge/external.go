@@ -372,10 +372,13 @@ func (b *Bridge) settleExternalCursorLocked() {
 // It stays put while anything older may still be undelivered. A message
 // delivered live just after a reconnect can be newer than one missed during the
 // gap, which catch-up has yet to find, or has found and only queued because it
-// ran inside a slack_ask. Moving past that one would lose it to a restart.
+// ran inside a slack_ask. Moving past that one would lose it to a restart. The
+// same goes for a connection that lacks the scopes to look outside the home
+// channel: what is there stays unread until the app is reinstalled.
 func (b *Bridge) advanceExternalCursorLocked() bool {
 	ts := b.externalHandled
-	if b.needCatchUp || len(b.pendingExternals) > 0 || ts == "" ||
+	degraded := b.degradedGeneration != 0 && b.degradedGeneration == b.connGeneration
+	if !b.cfg.ExternalMessages || degraded || b.needCatchUp || len(b.pendingExternals) > 0 || ts == "" ||
 		(b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
 		return false
 	}

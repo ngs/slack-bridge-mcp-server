@@ -402,7 +402,9 @@ func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
 
 func TestTurningExternalMessagesOffForgetsTheCursor(t *testing.T) {
 	ctx := testContext(t)
-	b, _, _ := mentionBridge(ctx, t)
+	b, api, _ := mentionBridge(ctx, t)
+	// Catch-up has something to read, which must not bring the cursor back.
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel], ownerMsg("200.000100", "hello"))
 	store := NewStore(b.cfg.StateDir)
 	if err := store.SetExternals("150.000000", []messageKey{{otherChannel, "150.000000"}}); err != nil {
 		t.Fatalf("seeding the cursor: %v", err)
@@ -473,6 +475,40 @@ func TestTheExternalCursorFollowsWhatCatchUpRead(t *testing.T) {
 	waitOnce(ctx, t, b)
 	if state, err := b.store.Load(); err != nil || state.ExternalCursor != "200.000100" {
 		t.Errorf("cursor = %q %v, want the newest message read", state.ExternalCursor, err)
+	}
+}
+
+// Without the scopes to look in other channels, what was missed there is still
+// unread, and has to be found once the app is reinstalled with them.
+func TestMentionsUnreadForWantOfAScopeAreFoundLater(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	store := NewStore(b.cfg.StateDir)
+	if err := store.SetExternals("150.000000", nil); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	if err := store.SetMentionCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	api.joinedErr = missingScope("users.conversations")
+	api.joined = []string{otherChannel}
+	api.channelHistory[otherChannel] = []candidate{
+		{Channel: otherChannel, User: colleague, Text: mention("elsewhere"), TS: "200.000100"},
+	}
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel],
+		candidate{Channel: testChannel, User: colleague, Text: mention("home"), TS: "200.000200"})
+	if got, want := externalTexts(waitOnce(ctx, t, b).ExternalMessages), mention("home"); got != want {
+		t.Fatalf("external messages = %q, want %q", got, want)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	api.joinedErr = nil
+	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
+	defer func() { _ = next.Close() }()
+	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("elsewhere"); got != want {
+		t.Errorf("external messages = %q, want %q", got, want)
 	}
 }
 
