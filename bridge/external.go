@@ -409,8 +409,9 @@ func (b *Bridge) drainStreamExternals(externals <-chan ExternalMessage) {
 // the queue is left as it is meanwhile. A call cancelled there loses nothing,
 // and a message that arrives during the check waits for the next round.
 //
-// What it returns has been handed over but not recorded as delivered; see
-// confirmExternalsLocked.
+// What it returns belongs to the caller until reportExternals puts it in a
+// result or back in the queue, which the caller must see to. No other call can
+// confirm it before then.
 func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 	b.mu.Lock()
 	authors := make(map[string]bool)
@@ -464,7 +465,7 @@ func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 			b.noteExternalDeliveredLocked(m)
 		}
 	}
-	b.handedExternals = append(b.handedExternals, kept...)
+	b.externalsInFlight += len(kept)
 	b.advanceExternalCursorLocked()
 	b.saveExternalsLocked()
 	return kept
@@ -487,12 +488,13 @@ func (b *Bridge) reportExternals(ctx context.Context, stream Stream, external []
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	b.externalsInFlight -= len(external)
 	b.externalsLost.add(streamLostExternals(stream)...)
 	if ctx.Err() != nil {
-		b.pendingExternals = append(b.handedExternals, b.pendingExternals...)
-		b.handedExternals = nil
+		b.pendingExternals = append(b.pendingExternals, external...)
 		return false
 	}
+	b.handedExternals = append(b.handedExternals, external...)
 
 	result.ExternalMessages = external
 	result.ExternalMessagesDropped = !b.externalsLost.empty()
@@ -641,7 +643,8 @@ func (b *Bridge) advanceExternalCursorLocked() bool {
 	if es, ok := b.stream.(ExternalStream); ok {
 		b.externalsLost.add(es.LostExternalMessages()...)
 	}
-	unconfirmed := len(b.pendingExternals)+len(b.handedExternals) > 0 || !b.externalsLost.empty() || !b.handedLoss.empty()
+	unconfirmed := len(b.pendingExternals)+b.externalsInFlight+len(b.handedExternals) > 0 ||
+		!b.externalsLost.empty() || !b.handedLoss.empty()
 	ts := b.externalHandled
 	degraded := b.degradedGeneration != 0 && b.degradedGeneration == b.connGeneration
 	if !b.cfg.ExternalMessages || degraded || b.needCatchUp || unconfirmed || ts == "" ||

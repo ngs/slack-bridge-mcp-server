@@ -306,7 +306,7 @@ func TestExternalMentionsMissedWhileDownAreRecovered(t *testing.T) {
 // ones missed in the gap, and must not move the cursor past them.
 func TestTheExternalCursorWaitsForCatchUp(t *testing.T) {
 	ctx := testContext(t)
-	b, _, _ := externalBridge(ctx, t)
+	b, _, stream := externalBridge(ctx, t)
 	waitOnce(ctx, t, b)
 	before := b.externalCursor
 
@@ -314,7 +314,8 @@ func TestTheExternalCursorWaitsForCatchUp(t *testing.T) {
 		t.Fatalf("absorb() error = %v", err)
 	}
 	b.absorbExternal(notice(otherChannel, "9999999999.000100", "", mention("x")))
-	b.drainExternals(ctx)
+	var result WaitResult
+	b.reportExternals(ctx, stream, b.drainExternals(ctx), &result)
 	if b.externalCursor != before {
 		t.Errorf("cursor = %q before catch-up ran, want %q", b.externalCursor, before)
 	}

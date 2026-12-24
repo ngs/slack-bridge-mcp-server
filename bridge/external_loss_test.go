@@ -89,6 +89,10 @@ func TestACancelledDeliveryIsKept(t *testing.T) {
 	stream.externalsLost <- otherChannel
 
 	external := b.drainExternals(ctx)
+	// Another call in the meantime is no evidence that this one was received.
+	if _, _, err := b.apiForCall(); err != nil {
+		t.Fatalf("apiForCall() error = %v", err)
+	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
 	var unsent WaitResult
@@ -99,6 +103,22 @@ func TestACancelledDeliveryIsKept(t *testing.T) {
 	result := waitOnce(ctx, t, b)
 	if externalTSs(result.ExternalMessages) != "200.000100" || !slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
 		t.Errorf("Wait() = %+v, want the message and the loss", result)
+	}
+	if state, err := b.store.Load(); err != nil || len(state.DeliveredExternals) != 0 {
+		t.Errorf("delivered = %+v %v, want nothing recorded yet", state.DeliveredExternals, err)
+	}
+}
+
+func TestAnExternalDeliveryStillReportsLostReactions(t *testing.T) {
+	ctx := testContext(t)
+	b, _, _ := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	b.mu.Lock()
+	b.reactionsDropped = true
+	b.mu.Unlock()
+	b.absorbExternal(notice(otherChannel, "200.000100", "", mention("hi")))
+	if result := waitOnce(ctx, t, b); len(result.ExternalMessages) != 1 || !result.ReactionsDropped {
+		t.Errorf("Wait() = %+v, want the message and reactions_dropped", result)
 	}
 }
 

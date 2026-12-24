@@ -117,6 +117,9 @@ type Bridge struct {
 	seenExternalOrder []messageKey
 	// externalsLost is what the agent has yet to be told may be missing.
 	externalsLost externalLoss
+	// externalsInFlight counts the messages a wait has drained and not yet put
+	// in a result.
+	externalsInFlight int
 	// handedExternals and handedLoss went back in a result that no later call
 	// has shown to have arrived; see confirmExternalsLocked.
 	handedExternals []ExternalMessage
@@ -514,6 +517,7 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 			if !b.reportExternals(ctx, stream, external, &result) {
 				return WaitResult{}, ctx.Err()
 			}
+			result.ReactionsDropped = b.takeReactionsDropped(stream)
 			return result, nil
 		}
 
@@ -557,17 +561,14 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 				return result, nil
 			}
 			external := b.drainExternals(ctx)
-			result := WaitResult{
-				Messages: []Message{},
-				// A wait with nothing to hand over still has to say a
-				// reaction was lost: that is precisely when the agent's count
-				// is wrong and nothing else would tell it.
-				ReactionsDropped: b.takeReactionsDropped(stream),
-				TimedOut:         len(external) == 0,
-			}
+			result := WaitResult{Messages: []Message{}, TimedOut: len(external) == 0}
 			if !b.reportExternals(ctx, stream, external, &result) {
 				return WaitResult{}, ctx.Err()
 			}
+			// A wait with nothing to hand over still has to say a reaction was
+			// lost: that is precisely when the agent's count is wrong and
+			// nothing else would tell it.
+			result.ReactionsDropped = b.takeReactionsDropped(stream)
 			return result, nil
 
 		case <-sub:
