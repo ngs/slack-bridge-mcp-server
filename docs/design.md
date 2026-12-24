@@ -289,8 +289,8 @@ message.
 `app_mention` event, and catch-up can find what the socket already delivered.
 Messages are deduplicated by channel and timestamp, and the state file names the
 last 256 delivered so that a restart does not repeat one. `external_cursor` says
-where catch-up starts looking. It follows deliveries only, and does not move while
-a catch-up is due or a message is still queued: a message delivered live just
+where catch-up starts looking. It follows what has been delivered or read and
+found not to be for the app, and does not move while a catch-up is due or a message is still queued: a message delivered live just
 after a reconnect is newer than one missed during the gap, and moving for it would
 step over the missed one. A run with the feature off clears it.
 

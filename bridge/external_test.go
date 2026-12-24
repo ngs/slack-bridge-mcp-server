@@ -367,6 +367,11 @@ func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
 	api.channelHistory[otherChannel] = []candidate{
 		{Channel: otherChannel, User: colleague, Text: mention("missed"), TS: "200.000100"},
 	}
+	// In the home channel the owner's own message, which the question does hand
+	// over, moves the home cursor past the mention.
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel],
+		candidate{Channel: testChannel, User: colleague, Text: mention("at home"), TS: "200.000200"},
+		ownerMsg("200.000300", "from the owner"))
 
 	if _, err := b.Ask(ctx, AskRequest{Question: "Ship?", Options: []string{"yes", "no"}, Timeout: 20 * time.Millisecond}); err != nil {
 		t.Fatalf("Ask() error = %v", err)
@@ -374,11 +379,11 @@ func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
 	b.mu.Lock()
 	queued := len(b.pendingExternals)
 	// As if something newer had been delivered while catch-up was still due.
-	b.externalDelivered = "300.000100"
+	b.noteExternalHandledLocked("300.000100")
 	b.settleExternalCursorLocked()
 	b.mu.Unlock()
-	if queued != 1 {
-		t.Fatalf("%d messages queued by the question's catch-up, want 1", queued)
+	if queued != 2 {
+		t.Fatalf("%d messages queued by the question's catch-up, want 2", queued)
 	}
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
@@ -386,8 +391,12 @@ func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
 
 	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
 	defer func() { _ = next.Close() }()
-	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("missed"); got != want {
+	result := waitOnce(ctx, t, next)
+	if got, want := externalTexts(result.ExternalMessages), mention("missed")+"|"+mention("at home"); got != want {
 		t.Errorf("external messages = %q, want %q", got, want)
+	}
+	if len(result.Messages) != 0 {
+		t.Errorf("messages = %+v, want the owner's not repeated", result.Messages)
 	}
 }
 
@@ -401,6 +410,69 @@ func TestTurningExternalMessagesOffForgetsTheCursor(t *testing.T) {
 	waitOnce(ctx, t, b)
 	if state, err := store.Load(); err != nil || state.ExternalCursor != "" || len(state.DeliveredExternals) != 0 {
 		t.Errorf("state = %+v %v, want the cursor gone so turning it back on replays nothing", state, err)
+	}
+}
+
+// History arrives newest first, so the queue has to look for its oldest message
+// rather than assume it is at the front.
+func TestAnOverflowKeepsTheNewestWhateverTheOrder(t *testing.T) {
+	ctx := testContext(t)
+	b, _, _ := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	for i := maxPendingExternals; i >= 0; i-- {
+		b.absorbExternal(ExternalMessage{
+			TS: fmt.Sprintf("200.%06d", i), Channel: otherChannel, User: colleague, Text: mention("x"),
+		})
+	}
+	got := waitOnce(ctx, t, b)
+	if n := len(got.ExternalMessages); n != maxPendingExternals || !got.ExternalMessagesDropped ||
+		got.ExternalMessages[0].TS != "200.000001" {
+		t.Errorf("got %d messages from %+v, want all but the oldest", n, got.ExternalMessages[0])
+	}
+}
+
+// replyingAPI answers in the thread while the post is still in flight.
+type replyingAPI struct {
+	*fakeAPI
+	reply func()
+}
+
+func (a *replyingAPI) Post(ctx context.Context, channel, threadTS, text string) (string, error) {
+	a.reply()
+	return a.fakeAPI.Post(ctx, channel, threadTS, text)
+}
+
+func TestAReplyThatBeatsTheResponseIsDelivered(t *testing.T) {
+	ctx := testContext(t)
+	api := &replyingAPI{fakeAPI: &fakeAPI{botUserID: testBotUser}}
+	b := newUploadBridge(t, api)
+	b.cfg.ExternalMessages = true
+	api.reply = func() {
+		b.absorbExternal(ExternalMessage{
+			TS: "200.000100", ThreadTS: "150.000100", Channel: otherChannel, User: colleague, Text: "quick",
+		})
+	}
+	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel, ThreadTS: "150.000100"}); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if got := externalTexts(waitOnce(ctx, t, b).ExternalMessages); got != "quick" {
+		t.Errorf("external messages = %q, want the reply", got)
+	}
+}
+
+// Catch-up starts at the external cursor, so the cursor has to follow what was
+// read even when none of it was for the bot, or every reconnect would read the
+// home channel again from the same old point.
+func TestTheExternalCursorFollowsWhatCatchUpRead(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	if err := NewStore(b.cfg.StateDir).SetExternals("50.000000", nil); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel], ownerMsg("200.000100", "hello"))
+	waitOnce(ctx, t, b)
+	if state, err := b.store.Load(); err != nil || state.ExternalCursor != "200.000100" {
+		t.Errorf("cursor = %q %v, want the newest message read", state.ExternalCursor, err)
 	}
 }
 

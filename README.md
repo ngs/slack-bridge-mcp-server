@@ -301,9 +301,8 @@ The rest of the rules:
 
 **What is recovered after a gap.** While the session is down or the machine
 sleeps, nothing arrives live. On the next connection the bridge finds missed
-mentions made on a channel's surface: in the home channel, in the messages since
-yours last reached the session, and elsewhere in the newest hundred messages of
-up to twenty channels. It does not recover replies in threads, mentions inside
+mentions made on a channel's surface: in the newest thousand messages of the home
+channel, and in the newest hundred of up to twenty others. It does not recover replies in threads, mentions inside
 threads included, or anything beyond those limits, and it does not report that
 it missed them. Read the thread with `slack_history` when that matters. Mentions
 from before the setting was turned on, or from while it was off, are not delivered.

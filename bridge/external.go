@@ -228,17 +228,16 @@ func (b *Bridge) saveExternalsLocked() {
 	}
 }
 
-// notePosted remembers the thread a post belongs to, so replies to it are
-// delivered. A post on a channel's surface is the root of the thread its
-// replies will be in.
-func (b *Bridge) notePosted(channel, threadTS, ts string) {
-	if !b.cfg.ExternalMessages {
-		return
-	}
-	if threadTS == "" {
-		threadTS = ts
-	}
-	if channel == "" || threadTS == "" {
+// notePosted remembers a thread the bot posts in, so replies in it are
+// delivered.
+//
+// A post into an existing thread is noted before it is sent, because somebody
+// already reading that thread can answer before Slack's response is back. One
+// that then fails leaves the thread noted: the failure may only mean that the
+// response was lost. A post on a channel's surface is the root of the thread its
+// replies will be in, and can be noted only once its ts is known.
+func (b *Bridge) notePosted(channel, threadTS string) {
+	if !b.cfg.ExternalMessages || channel == "" || threadTS == "" {
 		return
 	}
 
@@ -266,12 +265,19 @@ func (b *Bridge) absorbExternal(m ExternalMessage) {
 	if !ok || b.seenExternalLocked(messageKey{m.Channel, m.TS}) {
 		return
 	}
-	if len(b.pendingExternals) >= maxPendingExternals {
-		// As for reactions: the newest are kept, and the marker says so.
-		b.pendingExternals = b.pendingExternals[1:]
+	b.pendingExternals = append(b.pendingExternals, m)
+	if len(b.pendingExternals) > maxPendingExternals {
+		// The newest are kept, as for reactions, and the marker says so. The
+		// oldest is looked for, since history arrives newest first.
+		oldest := 0
+		for i := range b.pendingExternals {
+			if tsLess(b.pendingExternals[i].TS, b.pendingExternals[oldest].TS) {
+				oldest = i
+			}
+		}
+		b.pendingExternals = append(b.pendingExternals[:oldest], b.pendingExternals[oldest+1:]...)
 		b.externalsDropped = true
 	}
-	b.pendingExternals = append(b.pendingExternals, m)
 	b.notifyPendingLocked()
 }
 
@@ -333,9 +339,7 @@ func (b *Bridge) drainExternals() []ExternalMessage {
 	}
 	sort.SliceStable(msgs, func(i, j int) bool { return tsLess(msgs[i].TS, msgs[j].TS) })
 
-	if newest := msgs[len(msgs)-1].TS; b.externalDelivered == "" || tsLess(b.externalDelivered, newest) {
-		b.externalDelivered = newest
-	}
+	b.noteExternalHandledLocked(msgs[len(msgs)-1].TS)
 	for _, m := range msgs {
 		b.deliveredExternals = append(b.deliveredExternals, messageKey{m.Channel, m.TS})
 	}
@@ -347,6 +351,14 @@ func (b *Bridge) drainExternals() []ExternalMessage {
 	return msgs
 }
 
+// noteExternalHandledLocked records that everything up to ts has been delivered,
+// is queued, or was not addressed to the bot. The caller must hold b.mu.
+func (b *Bridge) noteExternalHandledLocked(ts string) {
+	if ts != "" && (b.externalHandled == "" || tsLess(b.externalHandled, ts)) {
+		b.externalHandled = ts
+	}
+}
+
 // settleExternalCursorLocked persists a cursor move that had to wait for catch-up to
 // finish. The caller must hold b.mu.
 func (b *Bridge) settleExternalCursorLocked() {
@@ -355,15 +367,14 @@ func (b *Bridge) settleExternalCursorLocked() {
 	}
 }
 
-// advanceExternalCursorLocked moves the cursor up to what has been delivered,
-// and reports whether it moved. The caller must hold b.mu.
+// advanceExternalCursorLocked moves the cursor up to what has been handled, and reports whether it moved. The caller must hold b.mu.
 //
 // It stays put while anything older may still be undelivered. A message
 // delivered live just after a reconnect can be newer than one missed during the
 // gap, which catch-up has yet to find, or has found and only queued because it
 // ran inside a slack_ask. Moving past that one would lose it to a restart.
 func (b *Bridge) advanceExternalCursorLocked() bool {
-	ts := b.externalDelivered
+	ts := b.externalHandled
 	if b.needCatchUp || len(b.pendingExternals) > 0 || ts == "" ||
 		(b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
 		return false
@@ -375,8 +386,8 @@ func (b *Bridge) advanceExternalCursorLocked() bool {
 // externalFloorLocked is the point after which a message found in history is
 // news, or "" when the feature is off. The caller must hold b.mu.
 //
-// It follows deliveries alone. The mention cursor says how far the scan has
-// looked, which is further than what has been handed over.
+// The mention cursor would not do: it says how far the scan has looked, which
+// is further than what has been handed over.
 func (b *Bridge) externalFloorLocked() string {
 	if !b.cfg.ExternalMessages {
 		return ""

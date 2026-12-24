@@ -117,11 +117,11 @@ type Bridge struct {
 	seenExternalOrder []messageKey
 	externalsDropped  bool
 	// deliveredExternals are the messages handed over most recently, which the
-	// state file remembers. externalDelivered is the newest of them, and
-	// externalCursor what of that is safe to resume from; see
-	// advanceExternalCursorLocked.
+	// state file remembers. externalHandled is how far there is nothing left
+	// to look for, and externalCursor what of that is safe to resume from; see
+	// noteExternalHandledLocked and advanceExternalCursorLocked.
 	deliveredExternals []messageKey
-	externalDelivered  string
+	externalHandled    string
 	externalCursor     string
 	// botUserID is this app's own user ID, which is what a mention looks like
 	// in message text. It is learned when the connection opens.
@@ -712,6 +712,7 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 	b.mu.Unlock()
 
 	var fetched, conversations []Message
+	var homeRead string // the newest message the home channel's catch-up read
 	if needCatchUp {
 		if lastTS == "" {
 			// First run against this channel: seeding from the newest
@@ -724,7 +725,10 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 			lastTS = seeded
 		} else {
 			var err error
-			fetched, err = catchUp(ctx, api, channel, owner, lastTS, func(c candidate) {
+			fetched, err = catchUp(ctx, api, channel, owner, lastTS, externalFloor, func(c candidate) {
+				if homeRead == "" || tsLess(homeRead, c.TS) {
+					homeRead = c.TS
+				}
 				b.recoverExternal(c, channel, externalFloor, owner, botUserID)
 			})
 			if err != nil {
@@ -754,6 +758,9 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 		if b.lastTS == "" {
 			b.lastTS = lastTS
 		}
+		// The home channel is read first, so every other page read since covers
+		// at least as much.
+		b.noteExternalHandledLocked(homeRead)
 		b.settleExternalCursorLocked()
 	}
 
@@ -891,9 +898,10 @@ func (b *Bridge) seedCursor(ctx context.Context, api API, channel string) (strin
 // thread while the bridge was away is invisible to it. The second pass goes
 // and finds those.
 //
-// others is given every message on the channel's surface that is not the
-// owner's, for whoever has a use for them.
-func catchUp(ctx context.Context, api API, channel, owner, after string, others func(candidate)) ([]Message, error) {
+// each is given every message read on the channel's surface, whoever wrote it.
+// from, when it is set and older than after, starts that reading earlier; the
+// owner's messages are still returned only from after on.
+func catchUp(ctx context.Context, api API, channel, owner, after, from string, each func(candidate)) ([]Message, error) {
 	if api == nil {
 		return nil, errors.New("the bridge is not connected to Slack")
 	}
@@ -902,10 +910,13 @@ func catchUp(ctx context.Context, api API, channel, owner, after string, others 
 		messages []Message
 		cursor   string
 	)
+	if from == "" || tsLess(after, from) {
+		from = after
+	}
 	for page := 0; page < maxHistoryPages; page++ {
 		resp, err := api.History(ctx, HistoryRequest{
 			Channel: channel,
-			Oldest:  after,
+			Oldest:  from,
 			Cursor:  cursor,
 			Limit:   historyPageLimit,
 		})
@@ -914,10 +925,9 @@ func catchUp(ctx context.Context, api API, channel, owner, after string, others 
 		}
 
 		for _, c := range resp.Messages {
+			each(c)
 			if msg, ok := accept(c, channel, owner); ok {
 				messages = append(messages, msg)
-			} else {
-				others(c)
 			}
 		}
 
@@ -1123,6 +1133,7 @@ func (b *Bridge) Post(ctx context.Context, req PostRequest) (string, error) {
 	}
 
 	channel := b.channelFor(req.Channel)
+	b.notePosted(channel, req.ThreadTS)
 	ts, err := api.Post(ctx, channel, req.ThreadTS, req.Text)
 	if err != nil {
 		// The answer never landed, so the agent is still on the hook for it
@@ -1130,7 +1141,9 @@ func (b *Bridge) Post(ctx context.Context, req PostRequest) (string, error) {
 		b.restoreIndicator(ctx, retired)
 		return "", err
 	}
-	b.notePosted(channel, req.ThreadTS, ts)
+	if req.ThreadTS == "" {
+		b.notePosted(channel, ts)
+	}
 	return ts, nil
 }
 
