@@ -51,7 +51,7 @@ at [Generate the two tokens](#generate-the-two-tokens).
    | `channels:read`, `groups:read` | `users.conversations`, which is how the search for [mentions](../README.md#talking-to-the-agent-in-other-channels) sent while you were away knows which channels to look in |
    | `reactions:write` | `reactions.add`, for the automatic 👀 receipt and for `slack_ack` |
    | `reactions:read` | `reactions.get` for [`slack_reactions`](../README.md#reactions-come-back-too), and required by the `reaction_added` / `reaction_removed` subscriptions below |
-   | `users:read` | `users.info`, which turns user IDs into names in [`slack_history`](../README.md#reading-the-channel) results. Optional: without it the tool falls back to raw IDs |
+   | `users:read` | `users.info`, which turns user IDs into names in [`slack_history`](../README.md#reading-the-channel) results. Optional: without it the tool falls back to raw IDs, and [other people's messages](../README.md#hearing-from-other-people), if turned on, are all withheld |
    | `app_mentions:read` | Required by the `app_mention` event subscription — Slack rejects a manifest, and the event subscription screen refuses the event, without it |
    | `files:read` | Downloading an [attachment](../README.md#attachments) with `slack_download`, and `files.info` when it is given a `file_id`. Optional, and only for the download: Slack reports a message's files either way, so uploads are delivered with their names, sizes and links whether or not you add it — without it, `slack_download` gets a login page instead of the file and fails with an error naming the scope as a possible reason |
    | `files:write` | `files.getUploadURLExternal` and `files.completeUploadExternal`, for [`slack_upload`](../README.md#sending-files). Optional: without it that one tool fails with an error naming the scope |
@@ -119,7 +119,7 @@ Then collect:
   scroll to the bottom of the **About** tab. This is `SLACK_BRIDGE_CHANNEL`.
 - **Your user ID** (`U…`) — your avatar → **Profile** → **⋮** → **Copy member
   ID**. This is `SLACK_BRIDGE_OWNER`, and only messages from this user are
-  relayed to the agent.
+  relayed to the agent as instructions.
 
 Keep the channel private and to yourself. Messages arriving over the bridge
 reach an agent with tool access on your machine; see
@@ -163,6 +163,8 @@ slack-bridge-mcp-server --version
 | `SLACK_BRIDGE_INDICATOR` | no | `off` disables the processing indicator |
 | `SLACK_BRIDGE_INDICATOR_GRACE` | no | seconds before it appears; default 10, clamped to 3–120 |
 | `SLACK_BRIDGE_INDICATOR_INTERVAL` | no | seconds between updates; default 10, clamped to 5–60 |
+| `SLACK_BRIDGE_EXTERNAL_MESSAGES` | no | `on` also reports [other people's mentions and thread replies](../README.md#hearing-from-other-people), without their text; off by default |
+| `SLACK_BRIDGE_EXTERNAL_CHANNELS` | no | channel IDs to limit that to, separated by commas; default every channel the app is in |
 
 Tokens are read from the environment and are never logged or written to the
 state file, so keeping them out of the repository is worth the small effort. A
@@ -200,6 +202,12 @@ session from:
   }
 }
 ```
+
+To also hear from other people, add
+`"SLACK_BRIDGE_EXTERNAL_MESSAGES": "on"` to that `env` block. It needs the
+`users:read` scope and no event beyond the ones above. Read
+[what it protects against and what it does not](../README.md#what-this-protects-against-and-what-it-does-not)
+first.
 
 Drop the `env` block if the variables are already in the session's environment,
 via direnv or your shell profile.

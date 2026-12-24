@@ -327,43 +327,66 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 
 	b.mu.Lock()
 	home, cursor := b.cfg.Channel, b.mentionCursor
+	externalFloor := b.externalFloorLocked()
 	b.mu.Unlock()
 
-	// One more than the cap, because the home channel is almost always in the
-	// list and is skipped below: asking for exactly the cap would quietly make
-	// it one channel smaller than it says it is.
-	channels, err := api.JoinedChannels(ctx, maxScannedChannels+1)
+	// Two more than the cap. The home channel is almost always in the list and
+	// is skipped below: asking for exactly the cap would quietly make it one
+	// channel smaller than it says it is. The other tells a list that just fits
+	// from one that was cut short.
+	channels, err := api.JoinedChannels(ctx, maxScannedChannels+2)
 	if err != nil {
 		return nil, "", err
 	}
+
+	more := len(channels) >= maxScannedChannels+2
+	channels, unlisted := b.externalChannelsFirst(channels, more)
 
 	var (
 		found   []Message
 		newest  = cursor
 		scanned int
-		skipped int
+		skipped []string
+		// read is the channels that need no mark: this pass reads them, or the
+		// home channel's catch-up does.
+		read = map[string]bool{home: true}
 	)
 	for _, channel := range channels {
 		if channel == "" || channel == home {
 			continue
 		}
 		if scanned >= maxScannedChannels {
-			skipped++
+			skipped = append(skipped, channel)
 			continue
 		}
 		scanned++
 
 		page, err := api.History(ctx, HistoryRequest{Channel: channel, Limit: mentionScanPageLimit})
 		if err != nil {
+			if unlisted[channel] && ctx.Err() == nil {
+				// Slack did not say the bot is in this one, so a refusal is no
+				// reason to give up on the rest. It is reported as unread.
+				log.Printf("could not search a channel in %s for missed mentions: %s", EnvExternalChannels, logSafe(err.Error(), maxLoggedError))
+				continue
+			}
 			return nil, "", err
 		}
+		read[channel] = true
 
+		var pageOldest, pageNewest string
 		for _, c := range page.Messages {
+			if pageOldest == "" || tsLess(c.TS, pageOldest) {
+				pageOldest = c.TS
+			}
+			if pageNewest == "" || tsLess(pageNewest, c.TS) {
+				pageNewest = c.TS
+			}
 			if c.TS != "" && (newest == "" || tsLess(newest, c.TS)) {
 				// Every message counts towards the cursor, not just the
 				// mentions: what it records is how far this pass has looked.
 				newest = c.TS
 			}
+			b.recoverExternal(c, channel, externalFloor)
 			if cursor == "" || !tsLess(cursor, c.TS) {
 				continue
 			}
@@ -376,11 +399,13 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 			}
 			found = append(found, msg)
 		}
+		b.noteHistoryRead(channel, externalFloor, pageOldest, pageNewest, page.HasMore || page.NextCursor != "")
 	}
+	b.noteChannelsUnread(read, skipped, more)
 
-	if skipped > 0 {
+	if len(skipped) > 0 {
 		log.Printf("looked for missed mentions in %d channels and skipped %d; a mention in one of those will only be seen when it is repeated",
-			scanned, skipped)
+			scanned, len(skipped))
 	}
 	if newest == "" {
 		// Not one message in any channel scanned, which is what a workspace the

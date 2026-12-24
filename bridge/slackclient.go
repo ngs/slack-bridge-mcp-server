@@ -9,6 +9,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/slack-go/slack"
@@ -35,6 +37,11 @@ const liveReactionBuffer = 256
 // a click that does not fit is simply lost: unlike a message, there is no
 // history to recover it from.
 const liveInteractionBuffer = 16
+
+// liveExternalBuffer is the queue for other people's messages. Only the ones
+// addressed to the bot are queued, so this is a burst of mentions rather than a
+// busy workspace.
+const liveExternalBuffer = 256
 
 // SocketModeConnector is the production Connector: a Web API client for
 // history, posting and reactions, plus a Socket Mode WebSocket for live
@@ -70,6 +77,10 @@ func (SocketModeConnector) Connect(ctx context.Context, cfg Config) (API, Stream
 		owner:        cfg.Owner,
 		botUserID:    auth.UserID,
 	}
+	if cfg.ExternalMessages {
+		stream.externals = make(chan ExternalMessage, liveExternalBuffer)
+		stream.externalScope = &externalScope{cfg: cfg, botUserID: auth.UserID}
+	}
 
 	go stream.consume(ctx, client)
 	go func() {
@@ -83,7 +94,7 @@ func (SocketModeConnector) Connect(ctx context.Context, cfg Config) (API, Stream
 		}
 	}()
 
-	return &webAPI{client: api, botUserID: auth.UserID, token: cfg.BotToken}, stream, nil
+	return &webAPI{client: api, botUserID: auth.UserID, teamID: auth.TeamID, token: cfg.BotToken}, stream, nil
 }
 
 // webAPI adapts *slack.Client to the API interface.
@@ -92,6 +103,8 @@ type webAPI struct {
 	// botUserID comes from the auth.test made when the connection was opened,
 	// so recognising a mention costs no extra call.
 	botUserID string
+	// teamID is the workspace the bot is installed in, from the same call.
+	teamID string
 	// token and httpClient are for the one request slack-go does not make for
 	// us: sending a file's bytes to the upload URL Slack issued (see sendFile).
 	// A nil httpClient means http.DefaultClient.
@@ -101,28 +114,36 @@ type webAPI struct {
 
 func (w *webAPI) BotUserID() string { return w.botUserID }
 
-// JoinedChannels lists the conversations the bot is a member of, one page of
+// JoinedChannels lists the conversations the bot is a member of, up to limit of
 // them. Public and private alike, since the owner can add the app to either,
 // and archived ones left out: nobody is going to mention the bot in there.
 //
-// One page is the whole story here on purpose. This feeds a best-effort scan
+// The limit is the whole story here on purpose. This feeds a best-effort scan
 // for mentions the session slept through, and paging through a workspace with
 // a thousand channels to find one would cost far more than the scan is worth.
+// Slack may return a short page with more to come, though, so pages are read
+// until the limit is reached: fewer than that means there are no others.
 func (w *webAPI) JoinedChannels(ctx context.Context, limit int) ([]string, error) {
-	channels, _, err := w.client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
-		Types:           []string{"public_channel", "private_channel"},
-		ExcludeArchived: true,
-		Limit:           limit,
-	})
-	if err != nil {
-		return nil, apiError("users.conversations", err)
+	ids := make([]string, 0, limit)
+	cursor := ""
+	for {
+		channels, next, err := w.client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
+			Types:           []string{"public_channel", "private_channel"},
+			ExcludeArchived: true,
+			Cursor:          cursor,
+			Limit:           limit - len(ids),
+		})
+		if err != nil {
+			return nil, apiError("users.conversations", err)
+		}
+		for _, c := range channels {
+			ids = append(ids, c.ID)
+		}
+		if next == "" || next == cursor || len(ids) >= limit {
+			return ids, nil
+		}
+		cursor = next
 	}
-
-	ids := make([]string, 0, len(channels))
-	for _, c := range channels {
-		ids = append(ids, c.ID)
-	}
-	return ids, nil
 }
 
 func (w *webAPI) History(ctx context.Context, req HistoryRequest) (HistoryPage, error) {
@@ -194,6 +215,26 @@ func (w *webAPI) UserName(ctx context.Context, userID string) (string, error) {
 		}
 	}
 	return userID, nil
+}
+
+// IsWorkspaceMember reads users.info for the author of a message.
+func (w *webAPI) IsWorkspaceMember(ctx context.Context, userID string) (bool, error) {
+	user, err := w.client.GetUserInfoContext(ctx, userID)
+	if err != nil {
+		return false, apiError("users.info", err)
+	}
+	return user.ID == userID && isWorkspaceMember(user, w.teamID), nil
+}
+
+// isWorkspaceMember is the rule. Without a team ID there is nothing to compare
+// with, and nobody passes.
+func isWorkspaceMember(u *slack.User, teamID string) bool {
+	if teamID == "" || u.IsStranger || u.Deleted || u.IsBot || u.IsConnectorBot || u.IsWorkflowBot {
+		return false
+	}
+	// An organization with several workspaces gives a person one home team and
+	// lists the workspaces they belong to separately.
+	return u.TeamID == teamID || slices.Contains(u.Enterprise.Teams, teamID)
 }
 
 // toCandidate normalises a Web API message. The channel is passed in because
@@ -532,6 +573,15 @@ type socketModeStream struct {
 	// a StreamDropped event would not fit either; the flag is converted into
 	// one as soon as there is room.
 	dropped atomic.Bool
+	// externals is nil unless the operator asked for other people's messages.
+	// What it carries are notices without text: no words but the owner's get
+	// past the socket either way.
+	externals     chan ExternalMessage
+	externalScope *externalScope
+	postedThreads atomic.Pointer[func(channel, threadTS string) bool]
+	// externalsLost is where a message did not fit the queue.
+	externalsLostMu sync.Mutex
+	externalsLost   externalLoss
 }
 
 func (s *socketModeStream) Events() <-chan StreamEvent { return s.events }
@@ -545,14 +595,30 @@ func (s *socketModeStream) Reactions() <-chan Reaction { return s.reactions }
 // to handing a batch over.
 func (s *socketModeStream) ReactionsDropped() bool { return s.reactionsDropped.Swap(false) }
 
+func (s *socketModeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
+
+func (s *socketModeStream) SetPostedThreads(posted func(channel, threadTS string) bool) {
+	s.postedThreads.Store(&posted)
+}
+
+func (s *socketModeStream) LostExternalMessages() []string {
+	s.externalsLostMu.Lock()
+	defer s.externalsLostMu.Unlock()
+	lost := s.externalsLost.list()
+	s.externalsLost = externalLoss{}
+	return lost
+}
+
 func (s *socketModeStream) consume(ctx context.Context, client *socketmode.Client) {
-	// Deferred calls run in reverse, so this closes reactions, then
-	// interactions, then events. The events channel is the one the bridge
-	// reports a disconnection from, and closing it last means the other two
-	// are already closed and drained by the time anybody acts on it.
+	// Deferred calls run in reverse, so events closes last. It is the channel
+	// the bridge reports a disconnection from, and closing it last means the
+	// others are already closed by the time anybody acts on it.
 	defer close(s.events)
 	defer close(s.interactions)
 	defer close(s.reactions)
+	if s.externals != nil {
+		defer close(s.externals)
+	}
 
 	ack := func(req socketmode.Request) { _ = client.Ack(req) }
 
@@ -629,6 +695,7 @@ func (s *socketModeStream) handle(ack acker, evt socketmode.Event) {
 		// this belongs to, and whether it belongs to one at all.
 		msg, ok := accept(c, "", s.owner)
 		if !ok {
+			s.emitExternal(c)
 			return
 		}
 		s.emit(StreamEvent{Kind: StreamMessage, Message: msg})
@@ -715,6 +782,8 @@ func toEventCandidate(data any) (candidate, bool) {
 			TS:       evt.TimeStamp,
 			ThreadTS: evt.ThreadTimeStamp,
 			Files:    toFiles(evt.Files),
+			// Slack also sends app_mention when an edit adds a mention.
+			EditEvent: evt.Edited != nil,
 		}, true
 	default:
 		return candidate{}, false
@@ -815,6 +884,34 @@ func (s *socketModeStream) emitReaction(r Reaction) {
 		// reports whether this is the first loss since the agent was last told.
 		if !s.reactionsDropped.Swap(true) {
 			log.Printf("dropped a reaction because nothing was reading them; read the tally with slack_reactions if you are counting")
+		}
+	}
+}
+
+// emitExternal queues the notice of a message from somebody other than the
+// owner, if the operator asked for those and it is addressed to the bot. An
+// overflow is recorded for the wait to report, as it is for reactions.
+func (s *socketModeStream) emitExternal(c candidate) {
+	if s.externals == nil {
+		return
+	}
+	scope := *s.externalScope
+	if posted := s.postedThreads.Load(); posted != nil {
+		scope.posted = *posted
+	}
+	m, ok := scope.classify(c, "")
+	if !ok {
+		return
+	}
+	select {
+	case s.externals <- m:
+	default:
+		s.externalsLostMu.Lock()
+		first := s.externalsLost.empty()
+		s.externalsLost.add(m.Channel)
+		s.externalsLostMu.Unlock()
+		if first {
+			log.Printf("dropped a message addressed to the bot because nothing was reading them; read the channel with slack_history")
 		}
 	}
 }

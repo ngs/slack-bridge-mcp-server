@@ -259,6 +259,47 @@ func streamDroppedReactions(stream Stream) bool {
 	return rs.ReactionsDropped()
 }
 
+// MemberChecker answers whether a user is a person in the bot's own workspace.
+// Guests of the workspace are. Bots, workflows, deactivated accounts and people
+// from other organizations, who share a channel over Slack Connect, are not.
+//
+// Like ReactionReader it is reached by type assertion. A connection without it
+// delivers nobody's messages but the owner's.
+type MemberChecker interface {
+	IsWorkspaceMember(ctx context.Context, userID string) (bool, error)
+}
+
+// ExternalStream is the optional half of Stream that reports what people other
+// than the owner wrote, without passing on what it says. Like ReactionStream it is
+// reached by type assertion, and it is only consulted when
+// Config.ExternalMessages is set.
+//
+// These travel on a channel of their own so that they can never fill the queue
+// the owner's messages arrive on, nor be taken for one of them.
+type ExternalStream interface {
+	// ExternalMessages delivers notices until the stream's context is done, at
+	// which point the channel is closed.
+	ExternalMessages() <-chan ExternalMessage
+	// SetPostedThreads supplies the test for a thread the bot has posted in,
+	// which is what makes an unmentioning reply worth queueing. Until it is
+	// called only mentions are. The function is safe to call from any goroutine
+	// and does not wait on a tool call.
+	SetPostedThreads(posted func(channel, threadTS string) bool)
+	// LostExternalMessages returns the channels in which a message was lost
+	// since it was last asked, and clears the record.
+	LostExternalMessages() []string
+}
+
+// streamLostExternals asks a stream where it lost any of other people's
+// messages since it was last asked.
+func streamLostExternals(stream Stream) []string {
+	es, ok := stream.(ExternalStream)
+	if !ok {
+		return nil
+	}
+	return es.LostExternalMessages()
+}
+
 // Connector opens both halves of the Slack connection. Connect is called
 // lazily, on the first slack_wait, and the returned Stream runs until ctx is
 // cancelled.

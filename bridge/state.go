@@ -48,6 +48,25 @@ type State struct {
 	// Slack timestamp is a moment, comparable across channels, and the question
 	// it answers — "what have I not looked at yet?" — is about time.
 	MentionCursor string `json:"mention_cursor,omitempty"`
+	// PostedThreads are the threads the bot has posted in, least recent first,
+	// ExternalCursor how far other people's messages have been delivered, and
+	// DeliveredExternals the ones delivered most recently, oldest first. They are
+	// recorded only while Config.ExternalMessages is set.
+	PostedThreads      []PostedThread     `json:"posted_threads,omitempty"`
+	ExternalCursor     string             `json:"external_cursor,omitempty"`
+	DeliveredExternals []DeliveredMessage `json:"delivered_externals,omitempty"`
+}
+
+// DeliveredMessage identifies one message already handed to a caller.
+type DeliveredMessage struct {
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
+}
+
+// PostedThread identifies one thread the bot has posted in.
+type PostedThread struct {
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts"`
 }
 
 // Store reads and writes the state file. It is safe for concurrent use within
@@ -226,6 +245,40 @@ func (s *Store) SetMentionCursor(ts string) error {
 		return nil
 	}
 	state.MentionCursor = ts
+	return s.saveLocked(state)
+}
+
+// SetPostedThreads replaces the threads the bot has posted in.
+func (s *Store) SetPostedThreads(threads []threadKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	state, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	state.PostedThreads = make([]PostedThread, 0, len(threads))
+	for _, t := range threads {
+		state.PostedThreads = append(state.PostedThreads, PostedThread{Channel: t.channel, ThreadTS: t.threadTS})
+	}
+	return s.saveLocked(state)
+}
+
+// SetExternals replaces the external message cursor and the messages delivered
+// most recently. An empty cursor clears both.
+func (s *Store) SetExternals(cursor string, delivered []messageKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	state, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	state.ExternalCursor = cursor
+	state.DeliveredExternals = make([]DeliveredMessage, 0, len(delivered))
+	for _, m := range delivered {
+		state.DeliveredExternals = append(state.DeliveredExternals, DeliveredMessage{Channel: m.channel, TS: m.ts})
+	}
 	return s.saveLocked(state)
 }
 

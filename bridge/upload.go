@@ -89,6 +89,9 @@ func (b *Bridge) Upload(ctx context.Context, req UploadRequest) (UploadResult, e
 	}
 
 	channel := b.channelFor(req.Channel)
+	// Slack does not report the ts of the message a file is shared in, so an
+	// upload on the surface leaves no thread to remember.
+	b.notePosted(channel, req.ThreadTS)
 	file, err := uploader.UploadFile(ctx, FileUpload{
 		Path:           req.Path,
 		Size:           info.Size(),

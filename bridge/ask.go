@@ -164,6 +164,7 @@ func (b *Bridge) Ask(ctx context.Context, req AskRequest) (AskResult, error) {
 		b.mu.Unlock()
 		return AskResult{}, err
 	}
+	b.confirmExternalsLocked()
 	if b.ask != nil {
 		b.mu.Unlock()
 		return AskResult{}, errors.New("a question is already waiting for an answer; wait for it to be answered or to time out before asking another")
@@ -186,6 +187,7 @@ func (b *Bridge) Ask(ctx context.Context, req AskRequest) (AskResult, error) {
 	// above leaves it alone, since nothing about the agent's work changed.
 	retired := b.stopIndicator()
 
+	b.notePosted(channel, threadTS)
 	ts, err := postQuestion(b.ctx, api, channel, threadTS, q)
 	if err != nil {
 		// No question went up, so the agent is still the one working and the
@@ -197,6 +199,9 @@ func (b *Bridge) Ask(ctx context.Context, req AskRequest) (AskResult, error) {
 	// The question is live from here, and clicks that arrived while it was
 	// being posted have been waiting for this.
 	b.adoptQuestion(ask, ts)
+	if threadTS == "" {
+		b.notePosted(channel, ts)
+	}
 
 	// The post deliberately outlives a cancelled call, so the cancellation has
 	// to be answered here instead — with the ts in hand, the buttons can

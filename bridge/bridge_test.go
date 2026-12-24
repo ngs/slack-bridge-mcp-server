@@ -40,7 +40,13 @@ type fakeAPI struct {
 	repliesErr      error
 	// names is what users.info resolves, and nameLookups counts the calls so a
 	// test can see the cache working.
-	names       map[string]string
+	names map[string]string
+	// outsiders are the users who are not people in this workspace.
+	outsiders     map[string]bool
+	memberErr     error
+	memberLookups int
+	// memberDelay makes each check take time.
+	memberDelay time.Duration
 	nameErr     error
 	nameLookups int
 	// nameDelay makes each users.info call take time, so a test can tell
@@ -242,6 +248,25 @@ func (f *fakeAPI) UserName(_ context.Context, userID string) (string, error) {
 	return name, nil
 }
 
+// IsWorkspaceMember vouches for everybody but the ones a test names.
+func (f *fakeAPI) IsWorkspaceMember(ctx context.Context, userID string) (bool, error) {
+	f.mu.Lock()
+	delay := f.memberDelay
+	f.mu.Unlock()
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.memberLookups++
+	if f.memberErr != nil {
+		return false, f.memberErr
+	}
+	return !f.outsiders[userID], ctx.Err()
+}
+
 func (f *fakeAPI) Post(_ context.Context, channel, threadTS, text string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -369,13 +394,19 @@ type fakeStream struct {
 	reactions    chan Reaction
 	// reactionsDropped stands in for a queue that overflowed.
 	reactionsDropped atomic.Bool
+	// externals is where a test puts notices of other people's messages. The
+	// bridge applies its rules to them again when it absorbs them.
+	externals     chan ExternalMessage
+	externalsLost chan string
 }
 
 func newFakeStream() *fakeStream {
 	return &fakeStream{
-		events:       make(chan StreamEvent, 16),
-		interactions: make(chan Interaction, 16),
-		reactions:    make(chan Reaction, 16),
+		events:        make(chan StreamEvent, 16),
+		interactions:  make(chan Interaction, 16),
+		reactions:     make(chan Reaction, 16),
+		externals:     make(chan ExternalMessage, 16),
+		externalsLost: make(chan string, 16),
 	}
 }
 
@@ -386,6 +417,22 @@ func (s *fakeStream) Interactions() <-chan Interaction { return s.interactions }
 func (s *fakeStream) Reactions() <-chan Reaction { return s.reactions }
 
 func (s *fakeStream) ReactionsDropped() bool { return s.reactionsDropped.Swap(false) }
+
+func (s *fakeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
+
+func (s *fakeStream) SetPostedThreads(func(channel, threadTS string) bool) {}
+
+func (s *fakeStream) LostExternalMessages() []string {
+	var lost []string
+	for {
+		select {
+		case c := <-s.externalsLost:
+			lost = append(lost, c)
+		default:
+			return lost
+		}
+	}
+}
 
 // fakeConnector hands out a fixed API and stream, and records how often it was
 // asked to connect.

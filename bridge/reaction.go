@@ -256,6 +256,7 @@ const maxSweep = 512
 func (b *Bridge) drainStream(stream Stream, reactions <-chan Reaction) {
 	closed, _ := b.drainStreamEvents(stream)
 	b.drainStreamReactions(reactions)
+	b.drainStreamExternals(b.externalsOf(stream))
 	if closed {
 		// The buffer is emptied first and the closure recorded after, so what
 		// the connection delivered before it died is kept and the next call

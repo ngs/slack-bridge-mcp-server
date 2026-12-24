@@ -100,6 +100,10 @@ type candidate struct {
 	// Files are the attachments the message carries, already narrowed to the
 	// fields the bridge reports.
 	Files []File
+	// EditEvent marks an event Slack sent because a message was edited rather
+	// than posted. It is not set on messages read from history, which carry
+	// whatever the text is now.
+	EditEvent bool
 }
 
 // accept reports whether the candidate is owner text worth relaying, returning

@@ -419,8 +419,8 @@ func TestTheMentionSearchIsBounded(t *testing.T) {
 	}
 	// One more than the cap is asked for, because the home channel is skipped
 	// and would otherwise cost one of the twenty.
-	if got := api.joinedCalls; len(got) != 1 || got[0] != maxScannedChannels+1 {
-		t.Errorf("users.conversations calls = %v, want one asking for %d channels", got, maxScannedChannels+1)
+	if got := api.joinedCalls; len(got) != 1 || got[0] != maxScannedChannels+2 {
+		t.Errorf("users.conversations calls = %v, want one asking for %d channels", got, maxScannedChannels+2)
 	}
 }
 
