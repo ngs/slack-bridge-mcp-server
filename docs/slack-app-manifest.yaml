@@ -19,7 +19,7 @@ display_information:
     session running on your own machine, so you can talk to that session from
     your phone. Everything the configured owner says in the configured home
     channel is relayed; anywhere else, mentioning the app opens a conversation
-    thread. Nobody else's messages are relayed.
+    thread. Nobody else's messages are relayed unless the operator turns that on.
   background_color: "#1f2933"
 features:
   bot_user:

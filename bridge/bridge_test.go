@@ -369,6 +369,10 @@ type fakeStream struct {
 	reactions    chan Reaction
 	// reactionsDropped stands in for a queue that overflowed.
 	reactionsDropped atomic.Bool
+	// externals is where a test puts other people's messages, unfiltered: the
+	// bridge judges them again when it absorbs them.
+	externals        chan ExternalMessage
+	externalsDropped atomic.Bool
 }
 
 func newFakeStream() *fakeStream {
@@ -376,6 +380,7 @@ func newFakeStream() *fakeStream {
 		events:       make(chan StreamEvent, 16),
 		interactions: make(chan Interaction, 16),
 		reactions:    make(chan Reaction, 16),
+		externals:    make(chan ExternalMessage, 16),
 	}
 }
 
@@ -386,6 +391,12 @@ func (s *fakeStream) Interactions() <-chan Interaction { return s.interactions }
 func (s *fakeStream) Reactions() <-chan Reaction { return s.reactions }
 
 func (s *fakeStream) ReactionsDropped() bool { return s.reactionsDropped.Swap(false) }
+
+func (s *fakeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
+
+func (s *fakeStream) FilterExternalMessages(func(ExternalMessage) bool) {}
+
+func (s *fakeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
 
 // fakeConnector hands out a fixed API and stream, and records how often it was
 // asked to connect.

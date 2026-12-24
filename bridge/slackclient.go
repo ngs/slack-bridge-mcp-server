@@ -36,6 +36,11 @@ const liveReactionBuffer = 256
 // history to recover it from.
 const liveInteractionBuffer = 16
 
+// liveExternalBuffer is the queue for other people's messages. Only the ones
+// addressed to the bot are queued, so this is a burst of mentions rather than a
+// busy workspace.
+const liveExternalBuffer = 256
+
 // SocketModeConnector is the production Connector: a Web API client for
 // history, posting and reactions, plus a Socket Mode WebSocket for live
 // events.
@@ -69,6 +74,9 @@ func (SocketModeConnector) Connect(ctx context.Context, cfg Config) (API, Stream
 		reactions:    make(chan Reaction, liveReactionBuffer),
 		owner:        cfg.Owner,
 		botUserID:    auth.UserID,
+	}
+	if cfg.ExternalMessages {
+		stream.externals = make(chan ExternalMessage, liveExternalBuffer)
 	}
 
 	go stream.consume(ctx, client)
@@ -532,6 +540,11 @@ type socketModeStream struct {
 	// a StreamDropped event would not fit either; the flag is converted into
 	// one as soon as there is room.
 	dropped atomic.Bool
+	// externals is nil unless the operator asked for other people's messages.
+	// While it is nil, no text but the owner's gets past the socket.
+	externals        chan ExternalMessage
+	externalFilter   atomic.Pointer[func(ExternalMessage) bool]
+	externalsDropped atomic.Bool
 }
 
 func (s *socketModeStream) Events() <-chan StreamEvent { return s.events }
@@ -545,14 +558,24 @@ func (s *socketModeStream) Reactions() <-chan Reaction { return s.reactions }
 // to handing a batch over.
 func (s *socketModeStream) ReactionsDropped() bool { return s.reactionsDropped.Swap(false) }
 
+func (s *socketModeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
+
+func (s *socketModeStream) FilterExternalMessages(keep func(ExternalMessage) bool) {
+	s.externalFilter.Store(&keep)
+}
+
+func (s *socketModeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
+
 func (s *socketModeStream) consume(ctx context.Context, client *socketmode.Client) {
-	// Deferred calls run in reverse, so this closes reactions, then
-	// interactions, then events. The events channel is the one the bridge
-	// reports a disconnection from, and closing it last means the other two
-	// are already closed and drained by the time anybody acts on it.
+	// Deferred calls run in reverse, so events closes last. It is the channel
+	// the bridge reports a disconnection from, and closing it last means the
+	// others are already closed by the time anybody acts on it.
 	defer close(s.events)
 	defer close(s.interactions)
 	defer close(s.reactions)
+	if s.externals != nil {
+		defer close(s.externals)
+	}
 
 	ack := func(req socketmode.Request) { _ = client.Ack(req) }
 
@@ -629,6 +652,7 @@ func (s *socketModeStream) handle(ack acker, evt socketmode.Event) {
 		// this belongs to, and whether it belongs to one at all.
 		msg, ok := accept(c, "", s.owner)
 		if !ok {
+			s.emitExternal(c)
 			return
 		}
 		s.emit(StreamEvent{Kind: StreamMessage, Message: msg})
@@ -715,6 +739,8 @@ func toEventCandidate(data any) (candidate, bool) {
 			TS:       evt.TimeStamp,
 			ThreadTS: evt.ThreadTimeStamp,
 			Files:    toFiles(evt.Files),
+			// Slack also sends app_mention when an edit adds a mention.
+			EditEvent: evt.Edited != nil,
 		}, true
 	default:
 		return candidate{}, false
@@ -815,6 +841,29 @@ func (s *socketModeStream) emitReaction(r Reaction) {
 		// reports whether this is the first loss since the agent was last told.
 		if !s.reactionsDropped.Swap(true) {
 			log.Printf("dropped a reaction because nothing was reading them; read the tally with slack_reactions if you are counting")
+		}
+	}
+}
+
+// emitExternal queues a message from somebody other than the owner, if the
+// operator asked for those and it is addressed to the bot. An overflow is
+// recorded for the wait to report, as it is for reactions.
+func (s *socketModeStream) emitExternal(c candidate) {
+	if s.externals == nil {
+		return
+	}
+	m, ok := acceptExternal(c, "", s.owner, s.botUserID)
+	if !ok {
+		return
+	}
+	if keep := s.externalFilter.Load(); keep != nil && !(*keep)(m) {
+		return
+	}
+	select {
+	case s.externals <- m:
+	default:
+		if !s.externalsDropped.Swap(true) {
+			log.Printf("dropped a message addressed to the bot because nothing was reading them; read the channel with slack_history")
 		}
 	}
 }

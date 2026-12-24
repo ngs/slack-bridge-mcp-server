@@ -105,6 +105,11 @@ func (b *Bridge) Upload(ctx context.Context, req UploadRequest) (UploadResult, e
 		}
 		return UploadResult{}, err
 	}
+	if req.ThreadTS != "" {
+		// Slack does not report the ts of the message a file is shared in, so an
+		// upload on the surface leaves no thread to remember.
+		b.notePosted(channel, req.ThreadTS, "")
+	}
 	return UploadResult{FileID: file.ID, Title: file.Title, Channel: channel}, nil
 }
 

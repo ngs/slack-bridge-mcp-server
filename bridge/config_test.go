@@ -132,3 +132,17 @@ func TestResolveStateDir(t *testing.T) {
 		}
 	})
 }
+
+// Other people's messages reach the agent only when somebody asked for that in
+// so many words, so a typo has to leave the feature off.
+func TestExternalMessagesAreOffUnlessTurnedOn(t *testing.T) {
+	for value, want := range map[string]bool{
+		"": false, "off": false, "0": false, "onn": false,
+		"on": true, " ON ": true, "true": true, "1": true, "yes": true,
+	} {
+		t.Setenv(EnvExternalMessages, value)
+		if got := LoadConfig().ExternalMessages; got != want {
+			t.Errorf("%s=%q: ExternalMessages = %v, want %v", EnvExternalMessages, value, got, want)
+		}
+	}
+}

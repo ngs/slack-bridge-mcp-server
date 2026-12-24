@@ -200,7 +200,9 @@ reason.
 The same filter is applied to history results and to live events, from one
 function, so a message cannot be relayed live but dropped on catch-up.
 
-Where a message was sent is a second question, answered in decision 6.
+Where a message was sent is a second question, answered in decision 6. What
+other people write can be delivered as well, but only on request and never as an
+owner message; see decision 8.
 
 ### 6. One home channel, and a mention everywhere else
 
@@ -262,6 +264,45 @@ live. Moving it on delivery would step over an older mention in another channel
 that the scan has not reached yet, and the duplicate it avoids costs nothing:
 a mention found twice is behind its thread's cursor the second time, and
 dropped.
+
+### 8. Other people's messages are opt-in, and a different type
+
+`SLACK_BRIDGE_EXTERNAL_MESSAGES=on` delivers messages from people other than the
+owner that mention the app or reply in a thread it has posted in. It is off by
+default because it changes who can put text in front of the agent.
+
+**A separate type and array.** `Message` is the owner speaking, and an agent acts
+on it. `ExternalMessage` is text to read. A flag on `Message` would leave every
+consumer one forgotten check away from obeying a stranger; two types and two
+arrays mean the bridge cannot put one where the other belongs. They also share
+no queue, cursor or socket channel, so a burst of them cannot displace the
+owner's messages.
+
+**Filtered at the socket.** The live queue is read only while a call is
+listening, so queueing the traffic of every channel for the bridge to sort later
+would let chatter push out the mentions. The bridge therefore gives the stream a
+test to apply before queueing. It has a lock of its own, so the socket's reader
+never waits on a tool call, and the bridge applies it again when it absorbs a
+message.
+
+**Delivered once.** Slack sends a mention as both a `message` and an
+`app_mention` event, and catch-up can find what the socket already delivered.
+Messages are deduplicated by channel and timestamp in memory, and
+`external_cursor` in the state file covers a restart. The cursor does not move
+while a catch-up is due: a message delivered live just after a reconnect is newer
+than one missed during the gap, and moving for it would step over the missed one.
+
+**Threads the app posted in** are kept in the state file, the most recent 500. A
+post on a channel's surface counts as the root of its own thread.
+
+**Recovery uses only what catch-up already reads**: the home channel's surface
+and the pages of the mention scan in decision 7. Thread replies would cost a
+`conversations.replies` call for each remembered thread on every reconnect, so
+they are not recovered. A first run starts the cursor at the present, so turning
+the feature on replays nothing.
+
+A question is the owner's to answer, so these neither interrupt `slack_ask` nor
+come back from it. They get no receipt and start no indicator.
 
 ## Tools
 
@@ -526,6 +567,9 @@ team's conversation into the agent's context.
 **The owner filter.** Inside those channels, only one Slack user ID is relayed,
 and that has not been relaxed by any of the above: a colleague can neither open
 a conversation by mentioning the app nor join one by replying in its thread.
+With decision 8 turned on their text does reach the agent, labelled as data in an
+array of its own. That label is guidance to a model and not an enforcement, so the
+session's tool permissions have to assume that text will be read.
 That includes tapping a `slack_ask` button, which carries the clicker's user ID
 and is checked against the owner exactly as a message is — and against the
 channel the question was asked in, so a stale question elsewhere cannot be the

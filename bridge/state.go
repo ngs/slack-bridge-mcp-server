@@ -48,6 +48,17 @@ type State struct {
 	// Slack timestamp is a moment, comparable across channels, and the question
 	// it answers — "what have I not looked at yet?" — is about time.
 	MentionCursor string `json:"mention_cursor,omitempty"`
+	// PostedThreads are the threads the bot has posted in, least recent first,
+	// and ExternalCursor how far other people's messages have been delivered.
+	// Both are written only when Config.ExternalMessages is set.
+	PostedThreads  []PostedThread `json:"posted_threads,omitempty"`
+	ExternalCursor string         `json:"external_cursor,omitempty"`
+}
+
+// PostedThread identifies one thread the bot has posted in.
+type PostedThread struct {
+	Channel  string `json:"channel"`
+	ThreadTS string `json:"thread_ts"`
 }
 
 // Store reads and writes the state file. It is safe for concurrent use within
@@ -226,6 +237,48 @@ func (s *Store) SetMentionCursor(ts string) error {
 		return nil
 	}
 	state.MentionCursor = ts
+	return s.saveLocked(state)
+}
+
+// Externals returns what is remembered for other people's messages: the threads
+// the bot has posted in, and the cursor.
+func (s *Store) Externals() ([]PostedThread, string, error) {
+	state, err := s.Load()
+	if err != nil {
+		return nil, "", err
+	}
+	return state.PostedThreads, state.ExternalCursor, nil
+}
+
+// SetPostedThreads replaces the threads the bot has posted in.
+func (s *Store) SetPostedThreads(threads []threadKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	state, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	state.PostedThreads = make([]PostedThread, 0, len(threads))
+	for _, t := range threads {
+		state.PostedThreads = append(state.PostedThreads, PostedThread{Channel: t.channel, ThreadTS: t.threadTS})
+	}
+	return s.saveLocked(state)
+}
+
+// SetExternalCursor moves the external message cursor forward, never back.
+func (s *Store) SetExternalCursor(ts string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	state, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	if state.ExternalCursor != "" && !tsLess(state.ExternalCursor, ts) {
+		return nil
+	}
+	state.ExternalCursor = ts
 	return s.saveLocked(state)
 }
 

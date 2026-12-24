@@ -327,6 +327,7 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 
 	b.mu.Lock()
 	home, cursor := b.cfg.Channel, b.mentionCursor
+	externalFloor := b.externalFloorLocked()
 	b.mu.Unlock()
 
 	// One more than the cap, because the home channel is almost always in the
@@ -364,6 +365,7 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 				// mentions: what it records is how far this pass has looked.
 				newest = c.TS
 			}
+			b.recoverExternal(c, channel, externalFloor, owner, botID)
 			if cursor == "" || !tsLess(cursor, c.TS) {
 				continue
 			}

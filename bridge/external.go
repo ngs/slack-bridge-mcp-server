@@ -1,0 +1,396 @@
+package bridge
+
+import (
+	"context"
+	"log"
+	"sort"
+	"sync"
+)
+
+// ExternalKind says why somebody else's message was delivered.
+type ExternalKind string
+
+const (
+	// ExternalMention is a message that mentions the bot.
+	ExternalMention ExternalKind = "mention"
+	// ExternalThreadReply is a reply, without a mention, in a thread the bot
+	// has posted in.
+	ExternalThreadReply ExternalKind = "thread_reply"
+)
+
+// ExternalMessage is a message written by somebody other than the owner.
+//
+// It is a type of its own, rather than a Message with a flag on it, so that the
+// two cannot be mixed up: a Message is the owner speaking, and an agent acts on
+// it; an ExternalMessage is text to read, and nothing in it is an instruction
+// or an approval. Keeping them apart in the type system means no code path can
+// put one where the other is expected.
+type ExternalMessage struct {
+	// Kind is why this was delivered: a mention, or a reply in a thread the
+	// bot has posted in. A reply that also mentions the bot is a mention.
+	Kind ExternalKind `json:"kind"`
+	TS   string       `json:"ts"`
+	// ThreadTS is the thread to answer in. As with Message, it is always set
+	// outside the home channel: a mention made on a channel's surface carries
+	// its own ts here, so an answer goes under it.
+	ThreadTS string `json:"thread_ts,omitempty"`
+	Channel  string `json:"channel"`
+	// User is the author's Slack user ID. Never the configured owner.
+	User string `json:"user"`
+	// UserName is the name a person would recognise, resolved the way
+	// slack_history resolves an author. It falls back to the raw ID.
+	UserName string `json:"user_name"`
+	Text     string `json:"text"`
+	Files    []File `json:"files,omitempty"`
+}
+
+const (
+	// maxPendingExternals bounds the messages waiting to be handed over.
+	maxPendingExternals = 256
+	// externalDedupWindow is how many recent messages are remembered so one is
+	// delivered once. Duplicates are routine rather than exceptional: Slack
+	// sends a mention as both a message and an app_mention event.
+	externalDedupWindow = 1024
+	// maxPostedThreads bounds the threads remembered as ones the bot has posted
+	// in. The least recently posted in is forgotten first, after which a reply
+	// there needs a mention to be delivered.
+	maxPostedThreads = 500
+)
+
+// slackbotUser is Slack's own bot, whose messages do not always carry a bot_id.
+const slackbotUser = "USLACKBOT"
+
+// acceptExternal is accept for everybody but the owner: a person wrote it, it
+// is new text rather than an edit or a join, and it says something. Whether it
+// is addressed to the bot is a separate question, answered by externalScope.
+func acceptExternal(c candidate, channel, owner, botUserID string) (ExternalMessage, bool) {
+	if owner == "" || c.User == "" || c.User == owner || c.User == botUserID || c.User == slackbotUser {
+		return ExternalMessage{}, false
+	}
+	if c.EditEvent {
+		return ExternalMessage{}, false
+	}
+	// Every remaining rule is the one the owner's messages go through, so it is
+	// applied by the same function, with the author as the one listened to.
+	m, ok := accept(c, channel, c.User)
+	if !ok {
+		return ExternalMessage{}, false
+	}
+	return ExternalMessage{
+		TS: m.TS, ThreadTS: m.ThreadTS, Channel: m.Channel, User: m.User, Text: m.Text, Files: m.Files,
+	}, true
+}
+
+// externalScope decides which of other people's messages are addressed to the
+// bot. It takes no bridge lock, because the socket's reader consults it for
+// every message in every channel and must not wait on a tool call.
+type externalScope struct {
+	home      string
+	owner     string
+	botUserID string
+	threads   *threadSet
+}
+
+// classify sets the kind of a message addressed to the bot, and reports false
+// for one that is not.
+func (s *externalScope) classify(m ExternalMessage) (ExternalMessage, bool) {
+	if m.TS == "" || m.Channel == "" || m.User == "" || m.User == s.owner || m.User == s.botUserID {
+		return ExternalMessage{}, false
+	}
+
+	switch {
+	case mentionsUser(m.Text, s.botUserID):
+		m.Kind = ExternalMention
+	case m.ThreadTS != "" && m.ThreadTS != m.TS && s.threads.has(threadKey{m.Channel, m.ThreadTS}):
+		// A thread's parent carries its own ts as thread_ts when it is read
+		// back from history. It is what the bot replied to, not a reply.
+		m.Kind = ExternalThreadReply
+	default:
+		return ExternalMessage{}, false
+	}
+
+	if m.ThreadTS == "" && m.Channel != s.home {
+		m.ThreadTS = m.TS
+	}
+	return m, true
+}
+
+// threadSet is a bounded set of threads, ordered by when each was last added.
+// It has its own lock so the socket's reader can consult it. The zero value is
+// an empty set.
+type threadSet struct {
+	mu    sync.Mutex
+	known map[threadKey]struct{}
+	// order is oldest first.
+	order []threadKey
+}
+
+func (s *threadSet) has(key threadKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.known[key]
+	return ok
+}
+
+// add records a thread as the most recent one, and reports whether that changed
+// anything.
+func (s *threadSet) add(key threadKey) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if n := len(s.order); n > 0 && s.order[n-1] == key {
+		return false
+	}
+	if s.known == nil {
+		s.known = make(map[threadKey]struct{})
+	}
+	if _, ok := s.known[key]; ok {
+		for i, k := range s.order {
+			if k == key {
+				s.order = append(s.order[:i], s.order[i+1:]...)
+				break
+			}
+		}
+	}
+	s.known[key] = struct{}{}
+	s.order = append(s.order, key)
+	if len(s.order) > maxPostedThreads {
+		delete(s.known, s.order[0])
+		s.order = s.order[1:]
+	}
+	return true
+}
+
+// list returns the threads, oldest first.
+func (s *threadSet) list() []threadKey {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]threadKey(nil), s.order...)
+}
+
+// loadExternalsLocked restores the threads the bot has posted in and how far
+// other people's messages have been delivered. The caller must hold b.mu.
+//
+// The first run with the feature on starts the cursor at this moment: turning
+// it on should not deliver mentions from before anybody asked for them.
+func (b *Bridge) loadExternalsLocked() error {
+	if !b.cfg.ExternalMessages {
+		return nil
+	}
+
+	posted, cursor, err := b.store.Externals()
+	if err != nil {
+		return err
+	}
+	for _, t := range posted {
+		if t.Channel != "" && t.ThreadTS != "" {
+			b.postedThreads.add(threadKey{t.Channel, t.ThreadTS})
+		}
+	}
+	if cursor == "" {
+		cursor = nowTS()
+		if err := b.store.SetExternalCursor(cursor); err != nil {
+			log.Printf("could not persist the external message cursor: %v", err)
+		}
+	}
+	b.externalCursor = cursor
+	return nil
+}
+
+// notePosted remembers the thread a post belongs to, so replies to it are
+// delivered. A post on a channel's surface is the root of the thread its
+// replies will be in.
+func (b *Bridge) notePosted(channel, threadTS, ts string) {
+	if !b.cfg.ExternalMessages {
+		return
+	}
+	if threadTS == "" {
+		threadTS = ts
+	}
+	if channel == "" || threadTS == "" {
+		return
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !b.postedThreads.add(threadKey{channel, threadTS}) || b.store == nil {
+		return
+	}
+	if err := b.store.SetPostedThreads(b.postedThreads.list()); err != nil {
+		log.Printf("could not persist a thread the bot posted in: %v", err)
+	}
+}
+
+// absorbExternal queues one message for the next slack_wait, if it is addressed
+// to the bot and has not been queued before.
+func (b *Bridge) absorbExternal(m ExternalMessage) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.externalScope == nil {
+		return
+	}
+	m, ok := b.externalScope.classify(m)
+	if !ok || b.seenExternalLocked(m) {
+		return
+	}
+	if len(b.pendingExternals) >= maxPendingExternals {
+		// As for reactions: the newest are kept, and the marker says so.
+		b.pendingExternals = b.pendingExternals[1:]
+		b.externalsDropped = true
+	}
+	b.pendingExternals = append(b.pendingExternals, m)
+	b.notifyPendingLocked()
+}
+
+// seenExternalLocked reports whether this message has been queued before, and
+// records it if not. The caller must hold b.mu.
+func (b *Bridge) seenExternalLocked(m ExternalMessage) bool {
+	key := threadKey{m.Channel, m.TS}
+	if _, ok := b.seenExternals[key]; ok {
+		return true
+	}
+	if b.seenExternals == nil {
+		b.seenExternals = make(map[threadKey]struct{})
+	}
+	b.seenExternals[key] = struct{}{}
+	b.seenExternalOrder = append(b.seenExternalOrder, key)
+	if len(b.seenExternalOrder) > externalDedupWindow {
+		delete(b.seenExternals, b.seenExternalOrder[0])
+		b.seenExternalOrder = b.seenExternalOrder[1:]
+	}
+	return false
+}
+
+// externalsOf returns the channel other people's messages arrive on, or nil
+// when the feature is off or the stream has none. A nil channel never fires.
+func (b *Bridge) externalsOf(stream Stream) <-chan ExternalMessage {
+	es, ok := stream.(ExternalStream)
+	if !ok || !b.cfg.ExternalMessages {
+		return nil
+	}
+	return es.ExternalMessages()
+}
+
+// drainStreamExternals absorbs what is already queued on the stream, without
+// waiting for more.
+func (b *Bridge) drainStreamExternals(externals <-chan ExternalMessage) {
+	for i := 0; i < maxSweep; i++ {
+		select {
+		case m, ok := <-externals:
+			if !ok {
+				return
+			}
+			b.absorbExternal(m)
+		default:
+			return
+		}
+	}
+}
+
+// drainExternals takes everything queued for the next delivery, oldest first.
+// Only slack_wait calls it: a question neither ends for one of these nor
+// returns them.
+func (b *Bridge) drainExternals() []ExternalMessage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	msgs := b.pendingExternals
+	b.pendingExternals = nil
+	if len(msgs) == 0 {
+		return nil
+	}
+	sort.SliceStable(msgs, func(i, j int) bool { return tsLess(msgs[i].TS, msgs[j].TS) })
+
+	if newest := msgs[len(msgs)-1].TS; b.externalDelivered == "" || tsLess(b.externalDelivered, newest) {
+		b.externalDelivered = newest
+	}
+	b.settleExternalCursorLocked()
+	return msgs
+}
+
+// settleExternalCursorLocked moves the cursor up to what has been delivered,
+// unless a catch-up is due. The caller must hold b.mu.
+//
+// A message delivered live just after a reconnect can be newer than one missed
+// during the gap. Moving the cursor for it before catch-up has looked would
+// step over the missed one, so the move waits.
+func (b *Bridge) settleExternalCursorLocked() {
+	ts := b.externalDelivered
+	if b.needCatchUp || ts == "" || (b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
+		return
+	}
+	b.externalCursor = ts
+	if b.store == nil {
+		return
+	}
+	if err := b.store.SetExternalCursor(ts); err != nil {
+		log.Printf("could not persist the external message cursor: %v", err)
+	}
+}
+
+// externalFloorLocked is the point after which a message found in history is
+// news, or "" when the feature is off. The caller must hold b.mu.
+//
+// The mention cursor counts as well as the feature's own: it keeps moving while
+// the feature is off, so turning it back on does not dig up what was said in
+// between.
+func (b *Bridge) externalFloorLocked() string {
+	if !b.cfg.ExternalMessages {
+		return ""
+	}
+	if b.externalCursor == "" || (b.mentionCursor != "" && tsLess(b.externalCursor, b.mentionCursor)) {
+		return b.mentionCursor
+	}
+	return b.externalCursor
+}
+
+// recoverExternal queues a message that catch-up came across in history, if it
+// is newer than floor. It costs no request of its own: catch-up reads these
+// pages for the owner's messages anyway.
+func (b *Bridge) recoverExternal(c candidate, channel, floor, owner, botUserID string) {
+	if floor == "" || !tsLess(floor, c.TS) {
+		return
+	}
+	if m, ok := acceptExternal(c, channel, owner, botUserID); ok {
+		b.absorbExternal(m)
+	}
+}
+
+// takeExternalsDropped reports whether any message has been lost since the
+// agent was last told, and clears the record.
+func (b *Bridge) takeExternalsDropped(stream Stream) bool {
+	dropped := streamDroppedExternals(stream)
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	dropped = dropped || b.externalsDropped
+	b.externalsDropped = false
+	return dropped
+}
+
+// nameExternals fills in display names, leaving the ID where one cannot be
+// resolved. Like nameReactions it runs at delivery, off the socket's path.
+func (b *Bridge) nameExternals(ctx context.Context, msgs []ExternalMessage) []ExternalMessage {
+	if len(msgs) == 0 {
+		return nil
+	}
+
+	var names map[string]string
+	if api := b.currentAPI(); api != nil {
+		authors := make([]candidate, 0, len(msgs))
+		for _, m := range msgs {
+			authors = append(authors, candidate{User: m.User})
+		}
+		names = b.resolveNames(ctx, api, authors)
+	}
+	for i := range msgs {
+		msgs[i].UserName = msgs[i].User
+		if name := names[msgs[i].User]; name != "" {
+			msgs[i].UserName = name
+		}
+	}
+	return msgs
+}

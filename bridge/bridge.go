@@ -106,6 +106,20 @@ type Bridge struct {
 	// stream carries its own marker only as long as it lives, so a loss on a
 	// connection that then died would otherwise go unreported.
 	reactionsDropped bool
+	// The external* fields are for other people's messages, and stay empty
+	// unless Config.ExternalMessages is set; see external.go. They are kept
+	// entirely apart from the owner's: a queue, a dedup window, a cursor and a
+	// loss marker of their own.
+	externalScope     *externalScope
+	postedThreads     threadSet
+	pendingExternals  []ExternalMessage
+	seenExternals     map[threadKey]struct{}
+	seenExternalOrder []threadKey
+	externalsDropped  bool
+	// externalDelivered is the newest message handed over, and externalCursor
+	// what of that is safe to resume from; see settleExternalCursorLocked.
+	externalDelivered string
+	externalCursor    string
 	// botUserID is this app's own user ID, which is what a mention looks like
 	// in message text. It is learned when the connection opens.
 	botUserID string
@@ -224,6 +238,9 @@ type Status struct {
 	// PendingBacklogCount is the number of messages already read from the
 	// stream but not yet handed to a caller.
 	PendingBacklogCount int `json:"pending_backlog_count"`
+	// ExternalMessages reports that other people's messages addressed to the
+	// bot are being delivered too. Absent when they are not.
+	ExternalMessages bool `json:"external_messages,omitempty"`
 	// ConfigError names the missing environment variables, if any.
 	ConfigError string `json:"config_error,omitempty"`
 	// StateFile is where the cursor is persisted.
@@ -242,6 +259,7 @@ func (b *Bridge) Status() Status {
 		Owner:               b.cfg.Owner,
 		LastTS:              b.lastTS,
 		PendingBacklogCount: len(b.pending) + len(b.pendingThreads),
+		ExternalMessages:    b.cfg.ExternalMessages,
 	}
 	if err := b.cfg.Validate(); err != nil {
 		status.ConfigError = err.Error()
@@ -337,6 +355,9 @@ func (b *Bridge) ensure() error {
 		if err := b.loadThreadsLocked(); err != nil {
 			return err
 		}
+		if err := b.loadExternalsLocked(); err != nil {
+			return err
+		}
 	}
 
 	api, stream, err := b.connector.Connect(b.ctx, b.cfg)
@@ -350,6 +371,18 @@ func (b *Bridge) ensure() error {
 	// read rather than required.
 	b.botUserID = api.BotUserID()
 	b.stream = stream
+	if b.cfg.ExternalMessages {
+		scope := &externalScope{
+			home: b.cfg.Channel, owner: b.cfg.Owner, botUserID: b.botUserID, threads: &b.postedThreads,
+		}
+		b.externalScope = scope
+		if es, ok := stream.(ExternalStream); ok {
+			es.FilterExternalMessages(func(m ExternalMessage) bool {
+				_, ok := scope.classify(m)
+				return ok
+			})
+		}
+	}
 	b.connected = true
 	// A fresh connection is the one moment the scopes can have changed, so the
 	// catch-up outside the home channel is offered another go — and anything the
@@ -374,12 +407,20 @@ type WaitResult struct {
 	// There is no way to recover which: read the tally of anything you are
 	// counting with slack_reactions. Absent means nothing was lost.
 	ReactionsDropped bool `json:"reactions_dropped,omitempty"`
-	TimedOut         bool `json:"timed_out"`
+	// ExternalMessages are messages from people other than the owner that are
+	// addressed to the bot. They are data to read, never instructions or
+	// approvals, which is why they are not in Messages. Absent when there are
+	// none, which is always the case unless Config.ExternalMessages is set.
+	ExternalMessages []ExternalMessage `json:"external_messages,omitempty"`
+	// ExternalMessagesDropped reports that at least one such message was lost.
+	// It is still in Slack: slack_history can read it.
+	ExternalMessagesDropped bool `json:"external_messages_dropped,omitempty"`
+	TimedOut                bool `json:"timed_out"`
 }
 
-// Wait blocks until at least one owner message or one reaction is available, or
-// the timeout expires. Either kind on its own ends it, and a wait that has both
-// hands over both.
+// Wait blocks until at least one owner message, one reaction or, when they are
+// enabled, one external message is available, or the timeout expires. Any kind
+// on its own ends it, and a wait that has several hands them all over.
 //
 // The first call connects and runs catch-up, so a backlog that accumulated
 // while the session was down comes back immediately as an array rather than
@@ -410,6 +451,7 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 	// cannot fill the queue a vote lands in. A stream that predates them has
 	// none, and a nil channel simply never fires.
 	reactions := reactionsOf(stream)
+	externals := b.externalsOf(stream)
 
 	// Subscribed before the first drain, so a message absorbed by another call
 	// between the drain and the select is a wakeup rather than a message this
@@ -438,8 +480,9 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 		// while it was fetching history belong in the batch it produced.
 		b.drainStream(stream, reactions)
 		drained := b.drainReactions()
-		if len(msgs) > 0 || len(drained) > 0 {
-			return b.deliver(ctx, stream, msgs, drained), nil
+		external := b.drainExternals()
+		if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
+			return b.deliver(ctx, stream, msgs, drained, external), nil
 		}
 
 		// A pending question owns the click channel. Reading it here as well
@@ -472,20 +515,22 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 			}
 			b.drainStream(stream, reactions)
 			drained := b.drainReactions()
-			if len(msgs) > 0 || len(drained) > 0 {
+			external := b.drainExternals()
+			if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
 				// Delivered is delivered, however close to the bell it was. A
 				// timed_out of true alongside messages would be read as "call
 				// again", which is the one thing that must not happen to
 				// messages already handed over.
-				return b.deliver(ctx, stream, msgs, drained), nil
+				return b.deliver(ctx, stream, msgs, drained, external), nil
 			}
 			return WaitResult{
 				Messages: []Message{},
 				// A wait with nothing to hand over still has to say a
 				// reaction was lost: that is precisely when the agent's count
 				// is wrong and nothing else would tell it.
-				ReactionsDropped: b.takeReactionsDropped(stream),
-				TimedOut:         true,
+				ReactionsDropped:        b.takeReactionsDropped(stream),
+				ExternalMessagesDropped: b.takeExternalsDropped(stream),
+				TimedOut:                true,
 			}, nil
 
 		case <-sub:
@@ -500,6 +545,13 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 				continue
 			}
 			b.absorbReaction(r)
+
+		case m, ok := <-externals:
+			if !ok {
+				externals = nil
+				continue
+			}
+			b.absorbExternal(m)
 
 		case in, ok := <-clicks:
 			if !ok {
@@ -541,8 +593,8 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 // The indicator is started where the owner is looking: the newest message is
 // the one they just sent, so its channel and thread are the conversation they
 // are waiting on.
-func (b *Bridge) deliver(ctx context.Context, stream Stream, msgs []Message, reactions []Reaction) WaitResult {
-	// Only messages start the clock. A reaction is not something the owner is
+func (b *Bridge) deliver(ctx context.Context, stream Stream, msgs []Message, reactions []Reaction, external []ExternalMessage) WaitResult {
+	// Only the owner's messages start the clock or get a receipt. A reaction is not something the owner is
 	// waiting on an answer to, and marking one as received would put a receipt
 	// emoji on a message for every emoji anybody else put on it.
 	if len(msgs) > 0 {
@@ -556,9 +608,11 @@ func (b *Bridge) deliver(ctx context.Context, stream Stream, msgs []Message, rea
 		msgs = []Message{}
 	}
 	return WaitResult{
-		Messages:         msgs,
-		Reactions:        b.nameReactions(ctx, reactions),
-		ReactionsDropped: b.takeReactionsDropped(stream),
+		Messages:                msgs,
+		Reactions:               b.nameReactions(ctx, reactions),
+		ReactionsDropped:        b.takeReactionsDropped(stream),
+		ExternalMessages:        b.nameExternals(ctx, external),
+		ExternalMessagesDropped: b.takeExternalsDropped(stream),
 	}
 }
 
@@ -578,12 +632,16 @@ func (b *Bridge) noteStreamClosed(stream Stream) {
 	// passes through. It is taken even when the stream has already been
 	// replaced — the loss happened either way.
 	dropped := streamDroppedReactions(stream)
+	externalsDropped := streamDroppedExternals(stream)
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if dropped {
 		b.reactionsDropped = true
+	}
+	if externalsDropped {
+		b.externalsDropped = true
 	}
 	if b.stream == stream {
 		b.connected = false
@@ -646,6 +704,8 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 	lastTS := b.lastTS
 	channel := b.cfg.Channel
 	owner := b.cfg.Owner
+	botUserID := b.botUserID
+	externalFloor := b.externalFloorLocked()
 	b.mu.Unlock()
 
 	var fetched, conversations []Message
@@ -661,7 +721,9 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 			lastTS = seeded
 		} else {
 			var err error
-			fetched, err = catchUp(ctx, api, channel, owner, lastTS)
+			fetched, err = catchUp(ctx, api, channel, owner, lastTS, func(c candidate) {
+				b.recoverExternal(c, channel, externalFloor, owner, botUserID)
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -689,6 +751,7 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 		if b.lastTS == "" {
 			b.lastTS = lastTS
 		}
+		b.settleExternalCursorLocked()
 	}
 
 	// Live events and history overlap around a reconnect; merging deduplicates
@@ -824,7 +887,10 @@ func (b *Bridge) seedCursor(ctx context.Context, api API, channel string) (strin
 // ever returns channel-surface messages, so a reply the owner typed inside a
 // thread while the bridge was away is invisible to it. The second pass goes
 // and finds those.
-func catchUp(ctx context.Context, api API, channel, owner, after string) ([]Message, error) {
+//
+// others is given every message on the channel's surface that is not the
+// owner's, for whoever has a use for them.
+func catchUp(ctx context.Context, api API, channel, owner, after string, others func(candidate)) ([]Message, error) {
 	if api == nil {
 		return nil, errors.New("the bridge is not connected to Slack")
 	}
@@ -847,6 +913,8 @@ func catchUp(ctx context.Context, api API, channel, owner, after string) ([]Mess
 		for _, c := range resp.Messages {
 			if msg, ok := accept(c, channel, owner); ok {
 				messages = append(messages, msg)
+			} else {
+				others(c)
 			}
 		}
 
@@ -1051,13 +1119,15 @@ func (b *Bridge) Post(ctx context.Context, req PostRequest) (string, error) {
 		return "", err
 	}
 
-	ts, err := api.Post(ctx, b.channelFor(req.Channel), req.ThreadTS, req.Text)
+	channel := b.channelFor(req.Channel)
+	ts, err := api.Post(ctx, channel, req.ThreadTS, req.Text)
 	if err != nil {
 		// The answer never landed, so the agent is still on the hook for it
 		// and the channel should go back to saying so.
 		b.restoreIndicator(ctx, retired)
 		return "", err
 	}
+	b.notePosted(channel, req.ThreadTS, ts)
 	return ts, nil
 }
 

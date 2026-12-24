@@ -24,6 +24,8 @@ const (
 
 	EnvAutoAck      = "SLACK_BRIDGE_AUTO_ACK"
 	EnvAutoAckEmoji = "SLACK_BRIDGE_AUTO_ACK_EMOJI"
+
+	EnvExternalMessages = "SLACK_BRIDGE_EXTERNAL_MESSAGES"
 )
 
 // DefaultAutoAckEmoji is the receipt reaction. Eyes reads as "I have seen
@@ -66,6 +68,11 @@ type Config struct {
 	// AutoAckEmoji is the receipt reaction's emoji name, without colons. Empty
 	// means DefaultAutoAckEmoji.
 	AutoAckEmoji string
+
+	// ExternalMessages delivers other people's messages that are addressed to
+	// the bot — mentions, and replies in threads it has posted in — through
+	// slack_wait, apart from the owner's. Off unless asked for.
+	ExternalMessages bool
 }
 
 // LoadConfig reads the configuration from the process environment. It never
@@ -88,6 +95,8 @@ func LoadConfig() Config {
 
 		AutoAckDisabled: switchedOff(os.Getenv(EnvAutoAck)),
 		AutoAckEmoji:    emojiName(os.Getenv(EnvAutoAckEmoji)),
+
+		ExternalMessages: switchedOn(EnvExternalMessages),
 	}
 }
 
@@ -109,6 +118,23 @@ func switchedOff(value string) bool {
 	default:
 		return false
 	}
+}
+
+// switchedOn reads a switch for a feature that is off by default. Only the
+// documented "on" and its synonyms turn it on; anything unrecognised leaves it
+// off and says so on stderr, since whoever set it presumably wanted something.
+func switchedOn(name string) bool {
+	raw := os.Getenv(name)
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true", "1", "yes":
+		return true
+	case "":
+		return false
+	}
+	if !switchedOff(raw) {
+		log.Printf("%s = %s is not on or off; leaving it off", name, logSafe(raw, maxLoggedValue))
+	}
+	return false
 }
 
 // durationSetting reads an optional number of seconds, falling back to the

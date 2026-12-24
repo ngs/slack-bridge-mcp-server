@@ -259,6 +259,33 @@ func streamDroppedReactions(stream Stream) bool {
 	return rs.ReactionsDropped()
 }
 
+// ExternalStream is the optional half of Stream that delivers what people other
+// than the owner wrote. Like ReactionStream it is reached by type assertion, and
+// it is only consulted when Config.ExternalMessages is set.
+//
+// These travel on a channel of their own so that they can never fill the queue
+// the owner's messages arrive on, nor be taken for one of them.
+type ExternalStream interface {
+	// ExternalMessages delivers messages until the stream's context is done, at
+	// which point the channel is closed.
+	ExternalMessages() <-chan ExternalMessage
+	// FilterExternalMessages sets the test a message has to pass to be queued.
+	// Without it the traffic of every channel the bot is in would compete for
+	// the queue with the few messages addressed to it. The function is safe to
+	// call from any goroutine and does not block.
+	FilterExternalMessages(keep func(ExternalMessage) bool)
+	// ExternalMessagesDropped reports whether any message was lost since it was
+	// last asked, and clears the record.
+	ExternalMessagesDropped() bool
+}
+
+// streamDroppedExternals asks a stream whether it lost any of other people's
+// messages since it was last asked.
+func streamDroppedExternals(stream Stream) bool {
+	es, ok := stream.(ExternalStream)
+	return ok && es.ExternalMessagesDropped()
+}
+
 // Connector opens both halves of the Slack connection. Connect is called
 // lazily, on the first slack_wait, and the returned Stream runs until ctx is
 // cancelled.

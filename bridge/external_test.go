@@ -1,0 +1,418 @@
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/slack-go/slack/socketmode"
+)
+
+// externalBridge is mentionBridge with other people's messages turned on.
+func externalBridge(ctx context.Context, t *testing.T) (*Bridge, *fakeAPI, *fakeStream) {
+	t.Helper()
+	b, api, stream := mentionBridge(ctx, t)
+	b.cfg.ExternalMessages = true
+	api.names = map[string]string{colleague: "Sam Okada"}
+	return b, api, stream
+}
+
+// say puts a colleague's message on the live stream.
+func say(stream *fakeStream, channel, ts, threadTS, text string) {
+	stream.externals <- ExternalMessage{TS: ts, ThreadTS: threadTS, Channel: channel, User: colleague, Text: text}
+}
+
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func externalTexts(msgs []ExternalMessage) string {
+	out := make([]string, 0, len(msgs))
+	for _, m := range msgs {
+		out = append(out, m.Text)
+	}
+	return strings.Join(out, "|")
+}
+
+func TestExternalMessagesAreNotDeliveredByDefault(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := mentionBridge(ctx, t)
+
+	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel}); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	say(stream, otherChannel, "200.000100", "", mention("hi"))
+	say(stream, otherChannel, "200.000200", api.postTS, "a reply")
+
+	result := waitOnce(ctx, t, b)
+	if !result.TimedOut || len(result.ExternalMessages) != 0 {
+		t.Fatalf("Wait() = %+v, want nothing with the feature off", result)
+	}
+	posted, cursor, err := b.store.Externals()
+	if err != nil || len(posted) != 0 || cursor != "" {
+		t.Errorf("state = %v %q %v, want nothing recorded with the feature off", posted, cursor, err)
+	}
+}
+
+func TestAnExternalMentionEndsAWaitApartFromTheOwnersMessages(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := externalBridge(ctx, t)
+	b.cfg.AutoAckDisabled = false
+	b.cfg.IndicatorDisabled = false
+
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		say(stream, otherChannel, "200.000100", "", mention("can you look?"))
+	}()
+	start := time.Now()
+	result, err := b.Wait(ctx, 30*time.Second)
+	if err != nil {
+		t.Fatalf("Wait() error = %v", err)
+	}
+	if time.Since(start) > 10*time.Second || result.TimedOut {
+		t.Fatal("the mention did not end the wait")
+	}
+	if result.Messages == nil || len(result.Messages) != 0 {
+		t.Errorf("messages = %v, want an empty array", result.Messages)
+	}
+	if len(result.ExternalMessages) != 1 {
+		t.Fatalf("external messages = %+v, want one", result.ExternalMessages)
+	}
+	m := result.ExternalMessages[0]
+	if m.Kind != ExternalMention || m.User != colleague || m.UserName != "Sam Okada" ||
+		m.Channel != otherChannel || m.ThreadTS != "200.000100" {
+		t.Errorf("external message = %+v", m)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	api.mu.Lock()
+	receipts := len(api.reactions)
+	api.mu.Unlock()
+	if receipts != 0 {
+		t.Errorf("%d receipt reactions, want none on somebody else's message", receipts)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.indicator != nil {
+		t.Error("somebody else's message started the progress indicator")
+	}
+	if b.threads[threadKey{otherChannel, "200.000100"}] {
+		t.Error("somebody else's mention opened an owner conversation")
+	}
+}
+
+func TestExternalRepliesAreDeliveredOnlyInThreadsTheBotPostedIn(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := externalBridge(ctx, t)
+
+	// On the surface, which makes the post itself the thread; and in a thread.
+	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel}); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel, ThreadTS: "150.000100"}); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+
+	say(stream, otherChannel, "200.000100", api.postTS, "under the post")
+	say(stream, otherChannel, "200.000200", "150.000100", "in the thread")
+	say(stream, otherChannel, "200.000300", "160.000100", "another thread")
+	say(stream, otherChannel, "200.000400", "", "surface chatter")
+	say(stream, testChannel, "200.000500", "150.000100", "same ts, another channel")
+	say(stream, otherChannel, "150.000100", "150.000100", "the parent")
+
+	result := waitOnce(ctx, t, b)
+	if got, want := externalTexts(result.ExternalMessages), "under the post|in the thread"; got != want {
+		t.Fatalf("external messages = %q, want %q", got, want)
+	}
+	for _, m := range result.ExternalMessages {
+		if m.Kind != ExternalThreadReply {
+			t.Errorf("kind = %q, want %q", m.Kind, ExternalThreadReply)
+		}
+	}
+}
+
+func TestPostedThreadsSurviveARestart(t *testing.T) {
+	ctx := testContext(t)
+	b, _, _ := externalBridge(ctx, t)
+	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel, ThreadTS: "150.000100"}); err != nil {
+		t.Fatalf("Post() error = %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	stream := newFakeStream()
+	next := New(ctx, b.cfg, &fakeConnector{api: &fakeAPI{botUserID: testBotUser}, stream: stream})
+	defer func() { _ = next.Close() }()
+	say(stream, otherChannel, "200.000100", "150.000100", "still there?")
+	if got := externalTexts(waitOnce(ctx, t, next).ExternalMessages); got != "still there?" {
+		t.Errorf("external messages = %q, want the reply in the remembered thread", got)
+	}
+}
+
+func TestAnExternalMessageIsDeliveredOnce(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+
+	say(stream, otherChannel, "200.000100", "", mention("once"))
+	say(stream, otherChannel, "200.000100", "", mention("once"))
+	if got := waitOnce(ctx, t, b).ExternalMessages; len(got) != 1 {
+		t.Fatalf("external messages = %+v, want one", got)
+	}
+	say(stream, otherChannel, "200.000100", "", mention("once"))
+	if got := waitOnce(ctx, t, b).ExternalMessages; len(got) != 0 {
+		t.Errorf("external messages = %+v, want nothing the second time", got)
+	}
+}
+
+func TestAQuestionIsNotInterruptedByAnExternalMessage(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := externalBridge(ctx, t)
+	api.questionTS = "100.000950"
+
+	say(stream, otherChannel, "200.000100", "", mention("me too"))
+	// Queued already, too, as a concurrent wait would leave it.
+	if err := func() error { b.mu.Lock(); defer b.mu.Unlock(); return b.ensure() }(); err != nil {
+		t.Fatalf("connecting: %v", err)
+	}
+	time.AfterFunc(20*time.Millisecond, func() {
+		b.absorbExternal(ExternalMessage{TS: "200.000200", Channel: otherChannel, User: colleague, Text: mention("and me")})
+	})
+
+	result, err := b.Ask(ctx, AskRequest{Question: "Ship?", Options: []string{"yes", "no"}, Timeout: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("Ask() error = %v", err)
+	}
+	if !result.TimedOut || result.Interrupted || len(result.Messages) != 0 {
+		t.Fatalf("Ask() = %+v, want an undisturbed timeout", result)
+	}
+
+	// Both are waiting for the next slack_wait, and so are replies to the
+	// question, which the bot posted.
+	say(stream, testChannel, "200.000300", "100.000950", "yes from me")
+	want := mention("me too") + "|" + mention("and me") + "|yes from me"
+	if got := externalTexts(waitOnce(ctx, t, b).ExternalMessages); got != want {
+		t.Errorf("external messages = %q, want %q", got, want)
+	}
+}
+
+func TestTheExternalQueueIsBoundedAndSaysSo(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+
+	for i := 0; i < maxPendingExternals+1; i++ {
+		b.absorbExternal(ExternalMessage{
+			TS: fmt.Sprintf("200.%06d", i), Channel: otherChannel, User: colleague, Text: mention("x"),
+		})
+	}
+	result := waitOnce(ctx, t, b)
+	if len(result.ExternalMessages) != maxPendingExternals || result.ExternalMessages[0].TS != "200.000001" {
+		t.Errorf("got %d messages, want the newest %d", len(result.ExternalMessages), maxPendingExternals)
+	}
+	if !result.ExternalMessagesDropped {
+		t.Error("the loss was not reported")
+	}
+	if result := waitOnce(ctx, t, b); result.ExternalMessagesDropped {
+		t.Error("the loss was reported twice")
+	}
+
+	// A loss on the socket is reported even with nothing else to deliver.
+	stream.externalsDropped.Store(true)
+	if result := waitOnce(ctx, t, b); !result.TimedOut || !result.ExternalMessagesDropped {
+		t.Errorf("Wait() = %+v, want a timeout that reports the loss", result)
+	}
+}
+
+func TestPostedThreadsAreBounded(t *testing.T) {
+	var s threadSet
+	first := threadKey{otherChannel, "0"}
+	s.add(first)
+	for i := 1; i < maxPostedThreads; i++ {
+		s.add(threadKey{otherChannel, fmt.Sprint(i)})
+	}
+	// Posting again keeps a thread; the least recently used one goes.
+	s.add(first)
+	s.add(threadKey{otherChannel, "new"})
+	if !s.has(first) || s.has(threadKey{otherChannel, "1"}) {
+		t.Error("the wrong thread was forgotten")
+	}
+	if len(s.order) != maxPostedThreads || len(s.known) != maxPostedThreads {
+		t.Errorf("remembering %d/%d threads, want %d", len(s.order), len(s.known), maxPostedThreads)
+	}
+}
+
+// What catch-up can recover: mentions on the surface of the channels it reads
+// anyway, home channel included. What was already delivered stays delivered.
+func TestExternalMentionsMissedWhileDownAreRecovered(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	store := NewStore(b.cfg.StateDir)
+	if err := store.SetExternalCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	if err := store.SetMentionCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	api.joined = []string{testChannel, otherChannel}
+	other := func(channel, ts, user, text string) candidate {
+		return candidate{Channel: channel, User: user, Text: text, TS: ts}
+	}
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel],
+		other(testChannel, "200.000100", colleague, mention("home")))
+	api.channelHistory[otherChannel] = []candidate{
+		other(otherChannel, "140.000100", colleague, mention("already delivered")),
+		other(otherChannel, "200.000200", colleague, mention("elsewhere")),
+		other(otherChannel, "200.000300", colleague, "chatter"),
+	}
+
+	result := waitOnce(ctx, t, b)
+	if got, want := externalTexts(result.ExternalMessages), mention("home")+"|"+mention("elsewhere"); got != want {
+		t.Fatalf("external messages = %q, want %q", got, want)
+	}
+	if len(result.Messages) != 0 {
+		t.Errorf("messages = %+v, want none", result.Messages)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
+	defer func() { _ = next.Close() }()
+	if result := waitOnce(ctx, t, next); len(result.ExternalMessages) != 0 {
+		t.Errorf("external messages after a restart = %+v, want none repeated", result.ExternalMessages)
+	}
+}
+
+// A message delivered between a reconnect and its catch-up is newer than the
+// ones missed in the gap, and must not move the cursor past them.
+func TestTheExternalCursorWaitsForCatchUp(t *testing.T) {
+	ctx := testContext(t)
+	b, _, _ := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	before := b.externalCursor
+
+	if err := b.absorb(StreamEvent{Kind: StreamConnected}); err != nil {
+		t.Fatalf("absorb() error = %v", err)
+	}
+	b.absorbExternal(ExternalMessage{TS: "9999999999.000100", Channel: otherChannel, User: colleague, Text: mention("x")})
+	b.drainExternals()
+	if b.externalCursor != before {
+		t.Errorf("cursor = %q before catch-up ran, want %q", b.externalCursor, before)
+	}
+	waitOnce(ctx, t, b)
+	if b.externalCursor != "9999999999.000100" {
+		t.Errorf("cursor = %q after catch-up, want the delivered message", b.externalCursor)
+	}
+}
+
+func TestTurningExternalMessagesOnDoesNotReplay(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	if err := NewStore(b.cfg.StateDir).SetMentionCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	api.joined = []string{otherChannel}
+	api.channelHistory[otherChannel] = []candidate{
+		{Channel: otherChannel, User: colleague, Text: mention("before anybody asked"), TS: "200.000100"},
+	}
+	if result := waitOnce(ctx, t, b); len(result.ExternalMessages) != 0 {
+		t.Errorf("external messages = %+v, want none from before the feature was on", result.ExternalMessages)
+	}
+}
+
+// externalEnvelope builds the Socket Mode envelope for a message event.
+func externalEnvelope(t *testing.T, event map[string]any) socketmode.Event {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"type": "event_callback", "event": event})
+	if err != nil {
+		t.Fatalf("building the payload: %v", err)
+	}
+	return eventsAPIEnvelope(t, string(payload))
+}
+
+func TestTheSocketSortsMessagesByAuthor(t *testing.T) {
+	event := func(extra map[string]any) map[string]any {
+		e := map[string]any{
+			"type": "message", "channel": otherChannel, "user": colleague,
+			"text": mention("hi"), "ts": "200.000100",
+		}
+		for k, v := range extra {
+			e[k] = v
+		}
+		return e
+	}
+	tests := []struct {
+		name            string
+		event           map[string]any
+		owner, external int
+	}{
+		{"a colleague's message", event(nil), 0, 1},
+		{"a colleague's app_mention", event(map[string]any{"type": "app_mention"}), 0, 1},
+		{"a colleague's upload", event(map[string]any{"subtype": "file_share", "files": []map[string]any{{"id": "F0"}}}), 0, 1},
+		{"the owner", event(map[string]any{"user": testOwner}), 1, 0},
+		{"the bridge's own bot", event(map[string]any{"user": testBotUser}), 0, 0},
+		{"another bot", event(map[string]any{"bot_id": "B0"}), 0, 0},
+		{"slackbot", event(map[string]any{"user": slackbotUser}), 0, 0},
+		{"a join", event(map[string]any{"subtype": "channel_join"}), 0, 0},
+		{"an edit", event(map[string]any{"subtype": "message_changed"}), 0, 0},
+		{"a deletion", event(map[string]any{"subtype": "message_deleted"}), 0, 0},
+		{"a mention added by an edit", event(map[string]any{
+			"type": "app_mention", "edited": map[string]any{"user": colleague, "ts": "200.000200"},
+		}), 0, 0},
+		{"chatter the filter refuses", event(map[string]any{"text": "lunch?"}), 0, 0},
+	}
+
+	scope := &externalScope{home: testChannel, owner: testOwner, botUserID: testBotUser, threads: &threadSet{}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stream := newTestStream(4)
+			stream.botUserID = testBotUser
+			stream.handle(func(socketmode.Request) {}, externalEnvelope(t, tt.event))
+			if len(stream.events) != tt.owner {
+				t.Errorf("off: owner events = %d, want %d", len(stream.events), tt.owner)
+			}
+
+			stream = newTestStream(4)
+			stream.botUserID = testBotUser
+			stream.externals = make(chan ExternalMessage, 4)
+			stream.FilterExternalMessages(func(m ExternalMessage) bool { _, ok := scope.classify(m); return ok })
+			stream.handle(func(socketmode.Request) {}, externalEnvelope(t, tt.event))
+			if len(stream.events) != tt.owner || len(stream.externals) != tt.external {
+				t.Errorf("on: owner events = %d, external = %d, want %d and %d",
+					len(stream.events), len(stream.externals), tt.owner, tt.external)
+			}
+		})
+	}
+}
+
+func TestAFullExternalSocketQueueIsReported(t *testing.T) {
+	stream := newTestStream(1)
+	stream.externals = make(chan ExternalMessage, 1)
+	for _, ts := range []string{"200.000100", "200.000200"} {
+		stream.emitExternal(candidate{Channel: otherChannel, User: colleague, Text: "hi", TS: ts})
+	}
+	if !stream.ExternalMessagesDropped() || stream.ExternalMessagesDropped() {
+		t.Error("an overflow should be reported exactly once")
+	}
+}
+
+func TestAnUploadIntoAThreadIsPostingInIt(t *testing.T) {
+	b := newUploadBridge(t, &uploadingAPI{fakeAPI: &fakeAPI{}})
+	b.cfg.ExternalMessages = true
+	_, err := b.Upload(testContext(t), UploadRequest{
+		Path: writeTemp(t, "a.txt", "x"), Channel: otherChannel, ThreadTS: "150.000100",
+	})
+	if err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	if !b.postedThreads.has(threadKey{otherChannel, "150.000100"}) {
+		t.Error("the thread was not remembered")
+	}
+}

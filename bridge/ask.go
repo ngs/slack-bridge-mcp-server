@@ -197,6 +197,7 @@ func (b *Bridge) Ask(ctx context.Context, req AskRequest) (AskResult, error) {
 	// The question is live from here, and clicks that arrived while it was
 	// being posted have been waiting for this.
 	b.adoptQuestion(ask, ts)
+	b.notePosted(channel, threadTS, ts)
 
 	// The post deliberately outlives a cancelled call, so the cancellation has
 	// to be answered here instead — with the ts in hand, the buttons can

@@ -119,7 +119,7 @@ Then collect:
   scroll to the bottom of the **About** tab. This is `SLACK_BRIDGE_CHANNEL`.
 - **Your user ID** (`U…`) — your avatar → **Profile** → **⋮** → **Copy member
   ID**. This is `SLACK_BRIDGE_OWNER`, and only messages from this user are
-  relayed to the agent.
+  relayed to the agent as instructions.
 
 Keep the channel private and to yourself. Messages arriving over the bridge
 reach an agent with tool access on your machine; see
@@ -163,6 +163,7 @@ slack-bridge-mcp-server --version
 | `SLACK_BRIDGE_INDICATOR` | no | `off` disables the processing indicator |
 | `SLACK_BRIDGE_INDICATOR_GRACE` | no | seconds before it appears; default 10, clamped to 3–120 |
 | `SLACK_BRIDGE_INDICATOR_INTERVAL` | no | seconds between updates; default 10, clamped to 5–60 |
+| `SLACK_BRIDGE_EXTERNAL_MESSAGES` | no | `on` also delivers [other people's mentions and thread replies](../README.md#hearing-from-other-people), as data; off by default |
 
 Tokens are read from the environment and are never logged or written to the
 state file, so keeping them out of the repository is worth the small effort. A
@@ -200,6 +201,11 @@ session from:
   }
 }
 ```
+
+To also hear from other people, add
+`"SLACK_BRIDGE_EXTERNAL_MESSAGES": "on"` to that `env` block. It needs no scope or
+event beyond the ones above; read
+[what it lets in](../README.md#hearing-from-other-people) first.
 
 Drop the `env` block if the variables are already in the session's environment,
 via direnv or your shell profile.
