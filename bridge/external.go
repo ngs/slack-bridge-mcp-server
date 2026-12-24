@@ -340,18 +340,26 @@ func (b *Bridge) absorbExternal(m ExternalMessage) {
 	if !b.externalScope.admits(m) || b.seenExternalLocked(messageKey{m.Channel, m.TS}) {
 		return
 	}
-	b.pendingExternals = append(b.pendingExternals, m)
-	if len(b.pendingExternals) > maxPendingExternals {
-		// The newest are kept, as for reactions, and the marker says so. The
-		// oldest is looked for, since history arrives newest first.
-		oldest := 0
-		for i := range b.pendingExternals {
-			if tsLess(b.pendingExternals[i].TS, b.pendingExternals[oldest].TS) {
-				oldest = i
-			}
+	b.queueExternalsLocked(m)
+}
+
+// queueExternalsLocked puts messages in the queue and wakes a blocked call. Past
+// the bound the oldest go, and the agent is told where they were. The caller
+// must hold b.mu.
+func (b *Bridge) queueExternalsLocked(msgs ...ExternalMessage) {
+	if len(msgs) == 0 {
+		return
+	}
+	b.pendingExternals = append(b.pendingExternals, msgs...)
+	if over := len(b.pendingExternals) - maxPendingExternals; over > 0 {
+		// Sorted first, since history arrives newest first.
+		sort.SliceStable(b.pendingExternals, func(i, j int) bool {
+			return tsLess(b.pendingExternals[i].TS, b.pendingExternals[j].TS)
+		})
+		for _, m := range b.pendingExternals[:over] {
+			b.externalsLost.add(m.Channel)
 		}
-		b.externalsLost.add(b.pendingExternals[oldest].Channel)
-		b.pendingExternals = append(b.pendingExternals[:oldest], b.pendingExternals[oldest+1:]...)
+		b.pendingExternals = b.pendingExternals[over:]
 	}
 	b.notifyPendingLocked()
 }
@@ -491,11 +499,7 @@ func (b *Bridge) reportExternals(ctx context.Context, stream Stream, external []
 	b.externalsInFlight -= len(external)
 	b.externalsLost.add(streamLostExternals(stream)...)
 	if ctx.Err() != nil {
-		if len(external) > 0 {
-			b.pendingExternals = append(b.pendingExternals, external...)
-			// Another wait may be blocked, and can deliver them now.
-			b.notifyPendingLocked()
-		}
+		b.queueExternalsLocked(external...)
 		return false
 	}
 	b.handedExternals = append(b.handedExternals, external...)
@@ -644,10 +648,12 @@ func (b *Bridge) settleExternalCursorLocked() {
 // for a result nobody is known to have received, and for a loss the agent has
 // not been told of: a restart must be able to come across either again.
 func (b *Bridge) advanceExternalCursorLocked() bool {
+	unread := 0 // still on the stream, where a restart would lose them
 	if es, ok := b.stream.(ExternalStream); ok {
 		b.externalsLost.add(es.LostExternalMessages()...)
+		unread = len(es.ExternalMessages())
 	}
-	unconfirmed := len(b.pendingExternals)+b.externalsInFlight+len(b.handedExternals) > 0 ||
+	unconfirmed := unread+len(b.pendingExternals)+b.externalsInFlight+len(b.handedExternals) > 0 ||
 		!b.externalsLost.empty() || !b.handedLoss.empty()
 	ts := b.externalHandled
 	degraded := b.degradedGeneration != 0 && b.degradedGeneration == b.connGeneration

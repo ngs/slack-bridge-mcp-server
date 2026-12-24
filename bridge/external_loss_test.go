@@ -134,6 +134,41 @@ func TestAKeptDeliveryWakesAnotherWait(t *testing.T) {
 	}
 }
 
+func TestAKeptDeliveryStaysWithinTheBound(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	b.absorbExternal(notice("C0ELSEWHERE", "200.000100", "", mention("hi")))
+	external := b.drainExternals(ctx)
+	for i := range maxPendingExternals {
+		b.absorbExternal(notice(otherChannel, fmt.Sprintf("300.%06d", i), "", mention("hi")))
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	b.reportExternals(cancelled, stream, external, &WaitResult{})
+	result := waitOnce(ctx, t, b)
+	if len(result.ExternalMessages) != maxPendingExternals || !slices.Equal(result.ExternalMessagesDroppedIn, []string{"C0ELSEWHERE"}) {
+		t.Errorf("%d messages, dropped in %v, want the oldest dropped and named", len(result.ExternalMessages), result.ExternalMessagesDroppedIn)
+	}
+}
+
+func TestTheCursorWaitsForWhatIsStillOnTheStream(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	say(stream, otherChannel, "200.000100", "", mention("hi"))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.noteExternalHandledLocked("9999999999.000100")
+	if b.advanceExternalCursorLocked() {
+		t.Error("the cursor moved past a message nobody had read off the stream")
+	}
+	<-stream.externals
+	if !b.advanceExternalCursorLocked() {
+		t.Error("the cursor did not move once the stream was empty")
+	}
+}
+
 // A short page is not the end of the list.
 func TestJoinedChannelsReadsPastAShortPage(t *testing.T) {
 	pages := map[string]string{
