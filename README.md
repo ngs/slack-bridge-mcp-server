@@ -286,13 +286,16 @@ included. The bridge checks each author with `users.info`, which needs the
 organizations in a Slack Connect channel, bots, workflows and deactivated
 accounts are not reported, and neither is anybody the check fails for. Those do
 not end a wait. The next result counts them in `external_messages_withheld`, and
-the log has the same number. Messages that Slack itself marks as a bot's,
+the log has the same number. If the check itself failed, the author may still be a
+colleague, so the channel is also listed in `external_messages_dropped_in`, as one
+to read. Messages that Slack itself marks as a bot's,
 including ones an app posts on a person's behalf, are left out without being
 counted, as are edits, deletions and join notices.
 
 **Where.** `SLACK_BRIDGE_EXTERNAL_CHANNELS` limits reports to the channel IDs you
 list. The home channel is not exempt: list it if you want it. If nothing in the
-list is a channel ID, nothing is reported.
+list is a channel ID, nothing is reported. The listed channels are also the first
+to be searched for mentions missed while the session was down, yours included.
 
 The rest of the rules:
 

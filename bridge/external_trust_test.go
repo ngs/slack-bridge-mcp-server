@@ -220,7 +220,7 @@ func TestOnlyConfirmedMembersAreDelivered(t *testing.T) {
 	// Alone, they do not end the wait: an outsider must not be able to wake the
 	// session. The count comes with whatever result is next.
 	result := waitOnce(ctx, t, b)
-	if !result.TimedOut || len(result.ExternalMessages) != 0 || result.ExternalMessagesWithheld != 2 {
+	if !result.TimedOut || len(result.ExternalMessages) != 0 || result.ExternalMessagesWithheld != 2 || result.ExternalMessagesDropped {
 		t.Errorf("Wait() = %+v, want a timeout counting two withheld", result)
 	}
 	if api.memberLookups != 1 {
@@ -240,8 +240,9 @@ func TestAnAuthorWhoCannotBeCheckedIsNotDelivered(t *testing.T) {
 	b, api, stream := externalBridge(ctx, t)
 	api.memberErr = errors.New("ratelimited")
 	say(stream, otherChannel, "200.000100", "", mention("hi"))
-	if result := waitOnce(ctx, t, b); len(result.ExternalMessages) != 0 || result.ExternalMessagesWithheld != 1 {
-		t.Errorf("Wait() = %+v, want it withheld", result)
+	if result := waitOnce(ctx, t, b); len(result.ExternalMessages) != 0 || result.ExternalMessagesWithheld != 1 ||
+		!slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
+		t.Errorf("Wait() = %+v, want it withheld and its channel named", result)
 	}
 
 	// The failure is not held against the next message.
@@ -251,6 +252,29 @@ func TestAnAuthorWhoCannotBeCheckedIsNotDelivered(t *testing.T) {
 	say(stream, otherChannel, "200.000200", "", mention("hi"))
 	if got := externalTSs(waitOnce(ctx, t, b).ExternalMessages); got != "200.000200" {
 		t.Errorf("external messages = %q, want the later one", got)
+	}
+}
+
+// Two authors, one known: only the failed check leaves something to go and read.
+func TestAFailedCheckNamesOnlyItsOwnChannel(t *testing.T) {
+	const outsider = "U0OUTSIDER"
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	b.rememberMember(outsider, false)
+	api.memberErr = context.DeadlineExceeded
+
+	known := notice("C0ELSEWHERE", "200.000100", "", mention("hi"))
+	known.User = outsider
+	b.absorbExternal(known)
+	b.absorbExternal(notice(otherChannel, "200.000200", "", mention("hi")))
+	result := waitOnce(ctx, t, b)
+	if result.ExternalMessagesWithheld != 2 || !slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
+		t.Errorf("Wait() = %+v, want two withheld and one channel named", result)
+	}
+	state, err := b.store.Load()
+	if err != nil || len(state.DeliveredExternals) != 1 || state.DeliveredExternals[0].Channel != "C0ELSEWHERE" {
+		t.Errorf("recorded = %+v %v, want only the one that was decided", state.DeliveredExternals, err)
 	}
 }
 

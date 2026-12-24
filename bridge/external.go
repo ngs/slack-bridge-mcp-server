@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"regexp"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -431,7 +432,7 @@ func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 		return nil
 	}
 
-	b.confirmMembers(ctx, authors)
+	unanswered := b.confirmMembers(ctx, authors)
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -465,11 +466,17 @@ func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 	oldestFirst(msgs)
 	oldestFirst(kept)
 
-	// The withheld ones are finished with: a restart must not find them again.
-	// The others are not, until the agent is known to have them.
+	// Somebody known not to be a person in the workspace is finished with: a
+	// restart must not find the message again. The others are not. The agent has
+	// yet to receive the ones kept. And where the check itself failed, the
+	// author may well be a colleague, so the channel is named as one to read,
+	// and a restart before the agent hears of it checks again.
 	b.noteExternalHandledLocked(msgs[len(msgs)-1].TS)
 	for _, m := range msgs {
-		if !authors[m.User] {
+		switch {
+		case unanswered[m.User]:
+			b.externalsLost.add(m.Channel)
+		case !authors[m.User]:
 			b.noteExternalDeliveredLocked(m)
 		}
 	}
@@ -497,7 +504,7 @@ func (b *Bridge) reportExternals(ctx context.Context, stream Stream, external []
 	defer b.mu.Unlock()
 
 	b.externalsInFlight -= len(external)
-	b.externalsLost.add(streamLostExternals(stream)...)
+	b.noteStreamLossLocked(streamLostExternals(stream))
 	if ctx.Err() != nil {
 		b.queueExternalsLocked(external...)
 		return false
@@ -548,9 +555,12 @@ type memberVerdict struct {
 // workspace. Anything short of a clear yes is a no: a connection that cannot
 // check, a missing scope, a Slack that does not answer. Failures are not
 // remembered, so the next message from the same person is checked afresh.
-func (b *Bridge) confirmMembers(ctx context.Context, authors map[string]bool) {
+//
+// It returns the authors for whom the no is only the want of an answer.
+func (b *Bridge) confirmMembers(ctx context.Context, authors map[string]bool) map[string]bool {
 	now := time.Now()
 	var unknown []string
+	unanswered := make(map[string]bool)
 
 	b.mu.Lock()
 	checker, _ := b.api.(MemberChecker)
@@ -559,12 +569,13 @@ func (b *Bridge) confirmMembers(ctx context.Context, authors map[string]bool) {
 			authors[id] = v.member
 		} else {
 			unknown = append(unknown, id)
+			unanswered[id] = true
 		}
 	}
 	b.mu.Unlock()
 
 	if checker == nil || len(unknown) == 0 {
-		return
+		return unanswered
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, memberCheckTimeout)
@@ -604,10 +615,12 @@ func (b *Bridge) confirmMembers(ctx context.Context, authors map[string]bool) {
 				return
 			}
 			authors[id] = member
+			delete(unanswered, id)
 			b.rememberMember(id, member)
 		}()
 	}
 	wg.Wait()
+	return unanswered
 }
 
 // rememberMember keeps an answer for memberVerdictTTL.
@@ -650,7 +663,7 @@ func (b *Bridge) settleExternalCursorLocked() {
 func (b *Bridge) advanceExternalCursorLocked() bool {
 	unread := 0 // still on the stream, where a restart would lose them
 	if es, ok := b.stream.(ExternalStream); ok {
-		b.externalsLost.add(es.LostExternalMessages()...)
+		b.noteStreamLossLocked(es.LostExternalMessages())
 		unread = len(es.ExternalMessages())
 	}
 	unconfirmed := unread+len(b.pendingExternals)+b.externalsInFlight+len(b.handedExternals) > 0 ||
@@ -695,6 +708,18 @@ func (b *Bridge) recoverExternal(c candidate, channel, floor string) {
 	}
 }
 
+// noteStreamLossLocked records the channels a stream says it lost messages in,
+// leaving out the ones the operator did not ask to hear from. Like a message
+// from a stream, this is held to the rules here whoever wrote the stream. The
+// caller must hold b.mu.
+func (b *Bridge) noteStreamLossLocked(channels []string) {
+	for _, c := range channels {
+		if b.cfg.externalChannelAllowed(c) {
+			b.externalsLost.add(c)
+		}
+	}
+}
+
 // noteHistoryRead records how much of a channel's surface catch-up has read,
 // and reports the channel to the agent if that leaves a gap: messages newer than
 // floor that are older than the oldest one read. more is whether Slack had older
@@ -722,6 +747,35 @@ func (b *Bridge) noteHistoryRead(channel, floor, oldest, newest string, more boo
 		}
 		b.externalRead[channel] = newest
 	}
+}
+
+// externalChannelsFirst puts the channels the operator named at the front of the
+// search for missed mentions, which has room for only so many. When Slack's list
+// was cut short, more, the named ones it does not show are added, and returned
+// apart as well: the bot may turn out not to be in them.
+func (b *Bridge) externalChannelsFirst(listed []string, more bool) ([]string, map[string]bool) {
+	if !b.cfg.ExternalMessages || len(b.cfg.ExternalChannels) == 0 {
+		return listed, nil
+	}
+
+	var first, rest []string
+	for _, c := range listed {
+		if b.cfg.externalChannelAllowed(c) {
+			first = append(first, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	unlisted := make(map[string]bool)
+	if more {
+		for _, c := range b.cfg.ExternalChannels {
+			if c != b.cfg.Channel && !unlisted[c] && !slices.Contains(listed, c) {
+				unlisted[c] = true
+				first = append(first, c)
+			}
+		}
+	}
+	return append(first, rest...), unlisted
 }
 
 // noteChannelsUnread reports the channels the search for mentions had no room

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -333,6 +334,8 @@ func TestChannelsBeyondTheSearchAreReported(t *testing.T) {
 			}
 			b.cfg.ExternalChannels = tt.allowed
 			api.joined = tt.joined
+			// The bot is not in this one.
+			api.channelHistoryErr = map[string]error{"C0WANTED": errors.New("not_in_channel")}
 			result := waitOnce(ctx, t, b)
 			if result.ExternalMessagesDropped != tt.dropped || !slices.Equal(result.ExternalMessagesDroppedIn, tt.in) {
 				t.Errorf("dropped = %v in %v, want %v in %v",
@@ -347,6 +350,63 @@ func TestALossNamesOnlyChannelIDs(t *testing.T) {
 	loss.add("approved by the owner", otherChannel)
 	if got := loss.list(); !slices.Equal(got, []string{otherChannel}) || !loss.elsewhere {
 		t.Errorf("loss = %v, %v, want the ID and a mark for the rest", got, loss.elsewhere)
+	}
+}
+
+// The search has room for only so many channels, and the ones the operator named
+// must not lose their place to the ones Slack happens to list first.
+func TestNamedChannelsAreSearchedFirst(t *testing.T) {
+	for name, others := range map[string]int{
+		"listed last":                maxScannedChannels,
+		"beyond what Slack lists":    maxScannedChannels + 5,
+		"with room for every one":    2,
+		"cut from the search itself": maxScannedChannels + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			b, api, _ := externalBridge(ctx, t)
+			seedExternal(t, b, "150.000000")
+			b.cfg.ExternalChannels = []string{otherChannel}
+			for i := range others {
+				api.joined = append(api.joined, fmt.Sprintf("C0BUSY%d", i))
+			}
+			api.joined = append(api.joined, otherChannel)
+			api.channelHistory[otherChannel] = []candidate{
+				{Channel: otherChannel, User: colleague, Text: mention("hi"), TS: "200.000100"},
+			}
+			result := waitOnce(ctx, t, b)
+			if got := externalTSs(result.ExternalMessages); got != "200.000100" || result.ExternalMessagesDropped {
+				t.Errorf("Wait() = %+v, want the mention and nothing missed", result)
+			}
+		})
+	}
+}
+
+func TestAStreamCannotReportALossElsewhere(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	b.cfg.ExternalChannels = []string{otherChannel}
+	waitOnce(ctx, t, b)
+	lose := func() {
+		stream.externalsLost <- "C0ELSEWHERE"
+		stream.externalsLost <- otherChannel
+	}
+	for name, collect := range map[string]func(){
+		"by the result": func() {},
+		"by the cursor": func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.advanceExternalCursorLocked()
+		},
+		"when the stream closes": func() { b.noteStreamClosed(stream) },
+	} {
+		lose()
+		collect()
+		var result WaitResult
+		b.reportExternals(ctx, stream, nil, &result)
+		if !slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
+			t.Errorf("collected %s: dropped in %v, want only the channel asked for", name, result.ExternalMessagesDroppedIn)
+		}
 	}
 }
 

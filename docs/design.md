@@ -290,7 +290,8 @@ messages.
 **Only people in the workspace, and only when that is certain.** The author is
 looked up with `users.info` and compared with the workspace from `auth.test`. Guests
 pass, since the workspace invited them; Slack Connect users, bots, workflows and
-deactivated accounts do not. A failed lookup counts as a no. The lookup happens
+deactivated accounts do not. A failed lookup counts as a no, but is reported as a
+loss in that channel, since it says nothing about the author. The lookup happens
 when a batch is handed over, off the socket's path and without the bridge's lock.
 What is withheld is counted for the agent and the operator, but does not end a
 wait, so an outsider cannot wake the session.
@@ -321,7 +322,8 @@ somebody left without an answer.
 **A loss names its channel.** When a queue overflows, or catch-up stops short of
 the cursor or of a channel, the next result lists the channels, so that the agent
 knows what to read. Channels beyond the page Slack lists cannot be named, and only
-the flag is set.
+the flag is set. The search takes the channels in `SLACK_BRIDGE_EXTERNAL_CHANNELS`
+first, including any that page leaves out, so that its limit falls on the others.
 
 **Threads the app posted in** are kept in the state file, the most recent 500. A
 post on a channel's surface counts as the root of its own thread.

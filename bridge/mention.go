@@ -339,6 +339,9 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 		return nil, "", err
 	}
 
+	more := len(channels) >= maxScannedChannels+2
+	channels, unlisted := b.externalChannelsFirst(channels, more)
+
 	var (
 		found   []Message
 		newest  = cursor
@@ -357,12 +360,18 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 			continue
 		}
 		scanned++
-		read[channel] = true
 
 		page, err := api.History(ctx, HistoryRequest{Channel: channel, Limit: mentionScanPageLimit})
 		if err != nil {
+			if unlisted[channel] && ctx.Err() == nil {
+				// Slack did not say the bot is in this one, so a refusal is no
+				// reason to give up on the rest. It is reported as unread.
+				log.Printf("could not search a channel in %s for missed mentions: %s", EnvExternalChannels, logSafe(err.Error(), maxLoggedError))
+				continue
+			}
 			return nil, "", err
 		}
+		read[channel] = true
 
 		var pageOldest, pageNewest string
 		for _, c := range page.Messages {
@@ -392,7 +401,7 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 		}
 		b.noteHistoryRead(channel, externalFloor, pageOldest, pageNewest, page.HasMore || page.NextCursor != "")
 	}
-	b.noteChannelsUnread(read, skipped, len(channels) >= maxScannedChannels+2)
+	b.noteChannelsUnread(read, skipped, more)
 
 	if len(skipped) > 0 {
 		log.Printf("looked for missed mentions in %d channels and skipped %d; a mention in one of those will only be seen when it is repeated",

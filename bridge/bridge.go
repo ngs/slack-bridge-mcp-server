@@ -677,7 +677,7 @@ func (b *Bridge) noteStreamClosed(stream Stream) {
 	if dropped {
 		b.reactionsDropped = true
 	}
-	b.externalsLost.add(externalsLost...)
+	b.noteStreamLossLocked(externalsLost)
 	if b.stream == stream {
 		b.connected = false
 	}
