@@ -205,10 +205,11 @@ decision or an action, tell the owner what was said and where, and wait for thei
 word, unless they already told you how to handle such a message.
 
 They are not marked as received, and `slack_ask` never returns them. If a result
-carries `external_messages_dropped: true`, some notices were lost: read the channel
-with `slack_history`. `external_messages_withheld` counts messages from people who
-could not be confirmed as members of this workspace. Replies in threads made
-while the session was down are not reported later either.
+carries `external_messages_dropped: true`, some notices were lost or may have
+been: read the channels in `external_messages_dropped_in` with `slack_history`.
+`external_messages_withheld` counts messages from people who could not be
+confirmed as members of this workspace. Replies in threads made while the session
+was down are not reported later either.
 
 ## Trust
 

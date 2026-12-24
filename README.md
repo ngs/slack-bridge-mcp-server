@@ -181,7 +181,7 @@ which is the lazy connect working as intended rather than a problem. [docs/setup
 
 | Tool | Arguments | Returns |
 |---|---|---|
-| `slack_wait` | `timeout_seconds` (optional, default 300, clamped to 5–1500) | `{"messages": [{"ts", "thread_ts"?, "user", "text", "channel", "files"?}…], "timed_out": false}`, oldest first, plus `reactions` when any emoji arrived: `[{"ts", "channel", "user", "user_name", "reaction", "added", "event_ts"}…]`, plus `reactions_dropped: true` when some were lost. With [other people's messages](#hearing-from-other-people) turned on, also `external_messages`, `external_messages_dropped` and `external_messages_withheld`. On timeout, `{"messages": [], "timed_out": true}`. |
+| `slack_wait` | `timeout_seconds` (optional, default 300, clamped to 5–1500) | `{"messages": [{"ts", "thread_ts"?, "user", "text", "channel", "files"?}…], "timed_out": false}`, oldest first, plus `reactions` when any emoji arrived: `[{"ts", "channel", "user", "user_name", "reaction", "added", "event_ts"}…]`, plus `reactions_dropped: true` when some were lost. With [other people's messages](#hearing-from-other-people) turned on, also `external_messages`, `external_messages_dropped`, `external_messages_dropped_in` and `external_messages_withheld`. On timeout, `{"messages": [], "timed_out": true}`. |
 | `slack_post` | `text` (required), `thread_ts`, `channel` (optional) | `{"ts", "channel"}` — where the message landed |
 | `slack_download` | `url` (a `url_private`) or `file_id` — exactly one — and `dir` (optional, an existing directory; default a new one under the system temporary directory) | `{"path", "name", "size", "mimetype"?}` — the absolute path of the saved file. Only `files.slack.com` URLs, at most 50 MB. Needs the `files:read` scope; see [Attachments](#attachments). |
 | `slack_upload` | `path` (required), `channel`, `thread_ts`, `initial_comment`, `filename`, `title` (all optional) | `{"file_id", "title"?, "channel"}` — the shared file and where it went. Needs the `files:write` scope; see [Sending files](#sending-files). |
@@ -305,9 +305,13 @@ The rest of the rules:
 - The app remembers the last 500 threads it posted in, across restarts. Threads
   it posted in before the setting was turned on are not among them; there, a
   mention is needed.
-- At most 256 reports wait to be collected. Past that some are lost and the next
-  result says `external_messages_dropped: true`; the messages are still in Slack,
-  and `slack_history` reads them.
+- At most 256 reports wait to be collected. Past that some are lost, and the next
+  result says `external_messages_dropped: true` and lists the channels in
+  `external_messages_dropped_in`. The messages are still in Slack, and
+  `slack_history` reads them.
+- A report counts as delivered when the session makes its next call to the
+  bridge. If the session ends before that, the next one is given the report
+  again, provided catch-up can find the message.
 
 ### What this protects against, and what it does not
 
@@ -348,11 +352,18 @@ It does not, and cannot, guarantee any of this:
 **What is recovered after a gap.** While the session is down or the machine
 sleeps, nothing arrives live. On the next connection the bridge finds missed
 mentions made on a channel's surface: in the newest thousand messages of the home
-channel, and in the newest hundred of up to twenty others. It does not recover
-replies in threads, mentions inside threads included, or anything beyond those
-limits, and it does not report that it missed them. Read the thread with
-`slack_history` when that matters. Mentions from before the setting was turned
-on, or from while it was off, are not reported.
+channel, and in the newest hundred of up to twenty others. If a channel has more
+than that, or there are more channels, the next result says
+`external_messages_dropped: true`. `external_messages_dropped_in` then lists the
+channels to read, as far as the bridge can name them: with more channels than it
+lists from Slack, it cannot name them all unless `SLACK_BRIDGE_EXTERNAL_CHANNELS`
+does. This means mentions may have been missed, not that any were; a busy channel
+can be named although everything in it arrived live.
+
+Replies in threads, and mentions inside threads, are not recovered, and the bridge
+does not report that it missed them. Read the thread with `slack_history` when
+that matters. Mentions from before the setting was turned on, or from while it was
+off, are not reported.
 
 ## Reading the channel
 

@@ -306,11 +306,22 @@ message.
 `app_mention` event, and catch-up can find what the socket already delivered.
 Messages are deduplicated by channel and timestamp, and the state file names the
 last 256 delivered so that a restart does not repeat one. `external_cursor` says
-where catch-up starts looking. It follows what has been
-delivered, or read and found not to be for the app, and does not move while a
-catch-up is due or a message is still queued: a message delivered live just after
-a reconnect is newer than one missed during the gap, and moving for it would step
-over the missed one. A run with the feature off clears it.
+where catch-up starts looking. It follows what has been delivered, or read
+and found not to be for the app, and does not move while a catch-up is due, a
+message is still queued, or a loss has yet to be reported: a message delivered
+live just after a reconnect is newer than one missed during the gap, and moving
+for it would step over the missed one. A run with the feature off clears it.
+
+**Delivered means received.** The bridge cannot see whether a result reached the
+agent, so a batch is recorded only when the next tool call arrives, and one whose
+call was cancelled goes back in the queue. A process that dies in between repeats
+a notice rather than losing it. A repeated notice costs a look; a lost one is
+somebody left without an answer.
+
+**A loss names its channel.** When a queue overflows, or catch-up stops short of
+the cursor or of a channel, the next result lists the channels, so that the agent
+knows what to read. Channels beyond the page Slack lists cannot be named, and only
+the flag is set.
 
 **Threads the app posted in** are kept in the state file, the most recent 500. A
 post on a channel's surface counts as the root of its own thread.

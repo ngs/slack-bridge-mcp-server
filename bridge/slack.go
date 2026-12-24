@@ -270,8 +270,9 @@ type MemberChecker interface {
 }
 
 // ExternalStream is the optional half of Stream that reports what people other
-// than the owner wrote, without passing on what it says. Like ReactionStream it is reached by type assertion, and
-// it is only consulted when Config.ExternalMessages is set.
+// than the owner wrote, without passing on what it says. Like ReactionStream it is
+// reached by type assertion, and it is only consulted when
+// Config.ExternalMessages is set.
 //
 // These travel on a channel of their own so that they can never fill the queue
 // the owner's messages arrive on, nor be taken for one of them.
@@ -284,16 +285,19 @@ type ExternalStream interface {
 	// called only mentions are. The function is safe to call from any goroutine
 	// and does not wait on a tool call.
 	SetPostedThreads(posted func(channel, threadTS string) bool)
-	// ExternalMessagesDropped reports whether any message was lost since it was
-	// last asked, and clears the record.
-	ExternalMessagesDropped() bool
+	// LostExternalMessages returns the channels in which a message was lost
+	// since it was last asked, and clears the record.
+	LostExternalMessages() []string
 }
 
-// streamDroppedExternals asks a stream whether it lost any of other people's
+// streamLostExternals asks a stream where it lost any of other people's
 // messages since it was last asked.
-func streamDroppedExternals(stream Stream) bool {
+func streamLostExternals(stream Stream) []string {
 	es, ok := stream.(ExternalStream)
-	return ok && es.ExternalMessagesDropped()
+	if !ok {
+		return nil
+	}
+	return es.LostExternalMessages()
 }
 
 // Connector opens both halves of the Slack connection. Connect is called

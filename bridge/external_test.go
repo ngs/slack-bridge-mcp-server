@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,7 +226,7 @@ func TestTheExternalQueueIsBoundedAndSaysSo(t *testing.T) {
 	if len(result.ExternalMessages) != maxPendingExternals || result.ExternalMessages[0].TS != "200.000001" {
 		t.Errorf("got %d messages, want the newest %d", len(result.ExternalMessages), maxPendingExternals)
 	}
-	if !result.ExternalMessagesDropped {
+	if !result.ExternalMessagesDropped || !slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
 		t.Error("the loss was not reported")
 	}
 	if result := waitOnce(ctx, t, b); result.ExternalMessagesDropped {
@@ -233,8 +234,9 @@ func TestTheExternalQueueIsBoundedAndSaysSo(t *testing.T) {
 	}
 
 	// A loss on the socket is reported even with nothing else to deliver.
-	stream.externalsDropped.Store(true)
-	if result := waitOnce(ctx, t, b); !result.TimedOut || !result.ExternalMessagesDropped {
+	stream.externalsLost <- "C0ELSEWHERE"
+	if result := waitOnce(ctx, t, b); !result.TimedOut || !result.ExternalMessagesDropped ||
+		!slices.Equal(result.ExternalMessagesDroppedIn, []string{"C0ELSEWHERE"}) {
 		t.Errorf("Wait() = %+v, want a timeout that reports the loss", result)
 	}
 }
@@ -288,6 +290,7 @@ func TestExternalMentionsMissedWhileDownAreRecovered(t *testing.T) {
 	if len(result.Messages) != 0 {
 		t.Errorf("messages = %+v, want none", result.Messages)
 	}
+	waitOnce(ctx, t, b)
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -345,6 +348,7 @@ func TestARedeliveryAfterARestartIsRecognised(t *testing.T) {
 	if got := waitOnce(ctx, t, b).ExternalMessages; len(got) != 1 {
 		t.Fatalf("external messages = %+v, want one", got)
 	}
+	waitOnce(ctx, t, b)
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -505,6 +509,7 @@ func TestMentionsUnreadForWantOfAScopeAreFoundLater(t *testing.T) {
 	if got, want := externalTSs(waitOnce(ctx, t, b).ExternalMessages), "200.000200"; got != want {
 		t.Fatalf("external messages = %q, want %q", got, want)
 	}
+	waitOnce(ctx, t, b)
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
@@ -589,8 +594,8 @@ func TestAFullExternalSocketQueueIsReported(t *testing.T) {
 	for _, ts := range []string{"200.000100", "200.000200"} {
 		stream.emitExternal(candidate{Channel: otherChannel, User: colleague, Text: mention("hi"), TS: ts})
 	}
-	if !stream.ExternalMessagesDropped() || stream.ExternalMessagesDropped() {
-		t.Error("an overflow should be reported exactly once")
+	if first, second := stream.LostExternalMessages(), stream.LostExternalMessages(); !slices.Equal(first, []string{otherChannel}) || len(second) != 0 {
+		t.Errorf("lost = %v then %v, want the channel exactly once", first, second)
 	}
 }
 

@@ -396,16 +396,17 @@ type fakeStream struct {
 	reactionsDropped atomic.Bool
 	// externals is where a test puts notices of other people's messages. The
 	// bridge applies its rules to them again when it absorbs them.
-	externals        chan ExternalMessage
-	externalsDropped atomic.Bool
+	externals     chan ExternalMessage
+	externalsLost chan string
 }
 
 func newFakeStream() *fakeStream {
 	return &fakeStream{
-		events:       make(chan StreamEvent, 16),
-		interactions: make(chan Interaction, 16),
-		reactions:    make(chan Reaction, 16),
-		externals:    make(chan ExternalMessage, 16),
+		events:        make(chan StreamEvent, 16),
+		interactions:  make(chan Interaction, 16),
+		reactions:     make(chan Reaction, 16),
+		externals:     make(chan ExternalMessage, 16),
+		externalsLost: make(chan string, 16),
 	}
 }
 
@@ -421,7 +422,17 @@ func (s *fakeStream) ExternalMessages() <-chan ExternalMessage { return s.extern
 
 func (s *fakeStream) SetPostedThreads(func(channel, threadTS string) bool) {}
 
-func (s *fakeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
+func (s *fakeStream) LostExternalMessages() []string {
+	var lost []string
+	for {
+		select {
+		case c := <-s.externalsLost:
+			lost = append(lost, c)
+		default:
+			return lost
+		}
+	}
+}
 
 // fakeConnector hands out a fixed API and stream, and records how often it was
 // asked to connect.

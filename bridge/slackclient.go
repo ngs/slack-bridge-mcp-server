@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 
 	"github.com/slack-go/slack"
@@ -567,10 +568,12 @@ type socketModeStream struct {
 	// externals is nil unless the operator asked for other people's messages.
 	// What it carries are notices without text: no words but the owner's get
 	// past the socket either way.
-	externals        chan ExternalMessage
-	externalScope    *externalScope
-	postedThreads    atomic.Pointer[func(channel, threadTS string) bool]
-	externalsDropped atomic.Bool
+	externals     chan ExternalMessage
+	externalScope *externalScope
+	postedThreads atomic.Pointer[func(channel, threadTS string) bool]
+	// externalsLost is where a message did not fit the queue.
+	externalsLostMu sync.Mutex
+	externalsLost   externalLoss
 }
 
 func (s *socketModeStream) Events() <-chan StreamEvent { return s.events }
@@ -590,7 +593,13 @@ func (s *socketModeStream) SetPostedThreads(posted func(channel, threadTS string
 	s.postedThreads.Store(&posted)
 }
 
-func (s *socketModeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
+func (s *socketModeStream) LostExternalMessages() []string {
+	s.externalsLostMu.Lock()
+	defer s.externalsLostMu.Unlock()
+	lost := s.externalsLost.list()
+	s.externalsLost = externalLoss{}
+	return lost
+}
 
 func (s *socketModeStream) consume(ctx context.Context, client *socketmode.Client) {
 	// Deferred calls run in reverse, so events closes last. It is the channel
@@ -889,7 +898,11 @@ func (s *socketModeStream) emitExternal(c candidate) {
 	select {
 	case s.externals <- m:
 	default:
-		if !s.externalsDropped.Swap(true) {
+		s.externalsLostMu.Lock()
+		first := s.externalsLost.empty()
+		s.externalsLost.add(m.Channel)
+		s.externalsLostMu.Unlock()
+		if first {
 			log.Printf("dropped a message addressed to the bot because nothing was reading them; read the channel with slack_history")
 		}
 	}

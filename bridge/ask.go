@@ -164,6 +164,7 @@ func (b *Bridge) Ask(ctx context.Context, req AskRequest) (AskResult, error) {
 		b.mu.Unlock()
 		return AskResult{}, err
 	}
+	b.confirmExternalsLocked()
 	if b.ask != nil {
 		b.mu.Unlock()
 		return AskResult{}, errors.New("a question is already waiting for an answer; wait for it to be answered or to time out before asking another")

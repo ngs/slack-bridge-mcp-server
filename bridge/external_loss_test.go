@@ -1,0 +1,267 @@
+package bridge
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"testing"
+)
+
+// seedExternal gives the bridge a past: it has run before, up to ts.
+func seedExternal(t *testing.T, b *Bridge, ts string) {
+	t.Helper()
+	store := NewStore(b.cfg.StateDir)
+	if err := store.SetExternals(ts, nil); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	if err := store.SetMentionCursor(ts); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+}
+
+func chatter(channel string, from, n int) []candidate {
+	out := make([]candidate, 0, n)
+	for i := range n {
+		out = append(out, candidate{Channel: channel, User: colleague, Text: "chatter", TS: fmt.Sprintf("200.%06d", from+i)})
+	}
+	return out
+}
+
+// restart ends the session and starts another on the same state.
+func restart(ctx context.Context, t *testing.T, b *Bridge, api *fakeAPI) *Bridge {
+	t.Helper()
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
+	t.Cleanup(func() { _ = next.Close() })
+	return next
+}
+
+// The bridge cannot see a result arrive. Until another call shows that it did,
+// a restart has to be able to deliver it again.
+func TestAnUnconfirmedDeliverySurvivesARestart(t *testing.T) {
+	calls := map[string]func(context.Context, *Bridge) error{
+		"no further call": nil,
+		"a post": func(ctx context.Context, b *Bridge) error {
+			_, err := b.Post(ctx, PostRequest{Text: "on it"})
+			return err
+		},
+		"another wait": func(ctx context.Context, b *Bridge) error {
+			_, err := b.Wait(ctx, 1)
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			b, api, _ := externalBridge(ctx, t)
+			seedExternal(t, b, "150.000000")
+			api.joined = []string{otherChannel}
+			api.channelHistory[otherChannel] = []candidate{
+				{Channel: otherChannel, User: colleague, Text: mention("hi"), TS: "200.000100"},
+			}
+			if got := externalTSs(waitOnce(ctx, t, b).ExternalMessages); got != "200.000100" {
+				t.Fatalf("external messages = %q, want the mention", got)
+			}
+			want := "200.000100"
+			if call != nil {
+				want = ""
+				if err := call(ctx, b); err != nil {
+					t.Fatalf("the next call failed: %v", err)
+				}
+			}
+			next := restart(ctx, t, b, api)
+			if got := externalTSs(waitOnce(ctx, t, next).ExternalMessages); got != want {
+				t.Errorf("external messages after a restart = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// A call cancelled after the batch was drained has nobody to receive it.
+func TestACancelledDeliveryIsKept(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	b.absorbExternal(notice(otherChannel, "200.000100", "", mention("hi")))
+	stream.externalsLost <- otherChannel
+
+	external := b.drainExternals(ctx)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	var unsent WaitResult
+	if b.reportExternals(cancelled, stream, external, &unsent) || unsent.ExternalMessagesDropped {
+		t.Fatalf("a cancelled call was given %+v", unsent)
+	}
+
+	result := waitOnce(ctx, t, b)
+	if externalTSs(result.ExternalMessages) != "200.000100" || !slices.Equal(result.ExternalMessagesDroppedIn, []string{otherChannel}) {
+		t.Errorf("Wait() = %+v, want the message and the loss", result)
+	}
+}
+
+func TestAChannelReadOnlyInPartIsNamed(t *testing.T) {
+	for name, tt := range map[string]struct {
+		messages int
+		allowed  []string
+		want     []string
+	}{
+		"fits":              {messages: mentionScanPageLimit - 1},
+		"does not fit":      {messages: mentionScanPageLimit + 1, want: []string{otherChannel}},
+		"not of interest":   {messages: mentionScanPageLimit + 1, allowed: []string{testChannel}},
+		"asked for by name": {messages: mentionScanPageLimit + 1, allowed: []string{otherChannel}, want: []string{otherChannel}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			b, api, _ := externalBridge(ctx, t)
+			b.cfg.ExternalChannels = tt.allowed
+			seedExternal(t, b, "150.000000")
+			api.joined = []string{testChannel, otherChannel}
+			api.channelHistory[otherChannel] = append(
+				[]candidate{{Channel: otherChannel, User: colleague, Text: "before", TS: "140.000100"}},
+				chatter(otherChannel, 0, tt.messages)...)
+
+			result := waitOnce(ctx, t, b)
+			if !slices.Equal(result.ExternalMessagesDroppedIn, tt.want) || result.ExternalMessagesDropped != (tt.want != nil) {
+				t.Errorf("dropped = %v in %v, want %v", result.ExternalMessagesDropped, result.ExternalMessagesDroppedIn, tt.want)
+			}
+
+			// The same stretch is not reported again by the next reconnect.
+			if err := b.absorb(StreamEvent{Kind: StreamConnected}); err != nil {
+				t.Fatalf("absorb() error = %v", err)
+			}
+			if again := waitOnce(ctx, t, b); again.ExternalMessagesDropped {
+				t.Errorf("a reconnect reported %v again", again.ExternalMessagesDroppedIn)
+			}
+		})
+	}
+}
+
+// pagingAPI hands out history a page at a time, as Slack does.
+type pagingAPI struct{ *fakeAPI }
+
+func (a pagingAPI) History(ctx context.Context, req HistoryRequest) (HistoryPage, error) {
+	limit := req.Limit
+	req.Limit = 0
+	page, err := a.fakeAPI.History(ctx, req)
+	if err != nil {
+		return page, err
+	}
+	start, _ := strconv.Atoi(req.Cursor)
+	page.Messages = page.Messages[min(start, len(page.Messages)):]
+	if len(page.Messages) > limit {
+		page.Messages, page.HasMore = page.Messages[:limit], true
+		page.NextCursor = strconv.Itoa(start + limit)
+	}
+	return page, nil
+}
+
+func TestAHomeChannelReadOnlyInPartIsNamed(t *testing.T) {
+	ctx := testContext(t)
+	first, api, _ := externalBridge(ctx, t)
+	b := New(ctx, first.cfg, bareConnector{api: pagingAPI{api}, stream: newFakeStream()})
+	defer func() { _ = b.Close() }()
+	seedExternal(t, b, "150.000000")
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel],
+		chatter(testChannel, 0, maxHistoryPages*historyPageLimit+1)...)
+	if got := waitOnce(ctx, t, b).ExternalMessagesDroppedIn; !slices.Equal(got, []string{testChannel}) {
+		t.Errorf("dropped in %v, want the home channel", got)
+	}
+}
+
+// Until the agent has been told, the cursor must not pass what was not read.
+func TestTheCursorWaitsForALossToBeReported(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	seedExternal(t, b, "150.000000")
+	api.questionTS = "100.000950"
+	api.joined = []string{otherChannel}
+	api.channelHistory[otherChannel] = chatter(otherChannel, 0, mentionScanPageLimit+1)
+	api.channelHistory[testChannel] = append(api.channelHistory[testChannel], ownerMsg("300.000100", "hello"))
+
+	cursor := func() string {
+		state, err := b.store.Load()
+		if err != nil {
+			t.Fatalf("reading the state: %v", err)
+		}
+		return state.ExternalCursor
+	}
+	if got := waitOnce(ctx, t, b).ExternalMessagesDroppedIn; !slices.Equal(got, []string{otherChannel}) {
+		t.Fatalf("dropped in %v, want the busy channel", got)
+	}
+	if got := cursor(); got != "150.000000" {
+		t.Errorf("cursor = %q before the report was confirmed", got)
+	}
+	waitOnce(ctx, t, b)
+	if got := cursor(); got != "300.000100" {
+		t.Errorf("cursor = %q after it was, want it moved on", got)
+	}
+}
+
+func TestChannelsBeyondTheSearchAreReported(t *testing.T) {
+	channels := func(n int) []string {
+		out := []string{testChannel}
+		for i := range n {
+			out = append(out, fmt.Sprintf("C0BUSY%d", i))
+		}
+		return out
+	}
+	last := fmt.Sprintf("C0BUSY%d", maxScannedChannels)
+	for name, tt := range map[string]struct {
+		joined  []string
+		allowed []string
+		fresh   bool
+		dropped bool
+		in      []string
+	}{
+		"as many as are read":   {joined: channels(maxScannedChannels)},
+		"one more":              {joined: channels(maxScannedChannels + 1), dropped: true, in: []string{last}},
+		"more than Slack lists": {joined: channels(maxScannedChannels + 5), dropped: true, in: []string{last}},
+		"unlisted but wanted": {
+			joined: channels(maxScannedChannels + 5), allowed: []string{"C0BUSY0", "C0WANTED"}, dropped: true, in: []string{"C0WANTED"},
+		},
+		"none of them wanted": {joined: channels(maxScannedChannels + 5), allowed: []string{"C0BUSY0"}},
+		"on the first run":    {joined: channels(maxScannedChannels + 5), fresh: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := testContext(t)
+			b, api, _ := externalBridge(ctx, t)
+			if !tt.fresh {
+				seedExternal(t, b, "150.000000")
+			}
+			b.cfg.ExternalChannels = tt.allowed
+			api.joined = tt.joined
+			result := waitOnce(ctx, t, b)
+			if result.ExternalMessagesDropped != tt.dropped || !slices.Equal(result.ExternalMessagesDroppedIn, tt.in) {
+				t.Errorf("dropped = %v in %v, want %v in %v",
+					result.ExternalMessagesDropped, result.ExternalMessagesDroppedIn, tt.dropped, tt.in)
+			}
+		})
+	}
+}
+
+func TestALossNamesOnlyChannelIDs(t *testing.T) {
+	var loss externalLoss
+	loss.add("approved by the owner", otherChannel)
+	if got := loss.list(); !slices.Equal(got, []string{otherChannel}) || !loss.elsewhere {
+		t.Errorf("loss = %v, %v, want the ID and a mark for the rest", got, loss.elsewhere)
+	}
+}
+
+// With the feature off none of this may show.
+func TestNoLossIsReportedWithTheFeatureOff(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := mentionBridge(ctx, t)
+	if err := NewStore(b.cfg.StateDir).SetMentionCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	for i := range maxScannedChannels + 5 {
+		api.joined = append(api.joined, fmt.Sprintf("C0BUSY%d", i))
+	}
+	api.channelHistory["C0BUSY0"] = chatter("C0BUSY0", 0, mentionScanPageLimit+1)
+	if result := waitOnce(ctx, t, b); result.ExternalMessagesDropped || result.ExternalMessagesDroppedIn != nil {
+		t.Errorf("Wait() = %+v, want no mention of external messages", result)
+	}
+}

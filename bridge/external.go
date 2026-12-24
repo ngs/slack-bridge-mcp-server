@@ -161,6 +161,45 @@ func (s *externalScope) admits(m ExternalMessage) bool {
 	}
 }
 
+// externalLoss is what the agent has to be told may be missing: the channels it
+// happened in, and whether there may be others the bridge cannot name.
+type externalLoss struct {
+	channels  map[string]struct{}
+	elsewhere bool
+}
+
+func (l *externalLoss) empty() bool { return len(l.channels) == 0 && !l.elsewhere }
+
+// add records channels by ID. Anything else is not repeated to the agent, only
+// counted as a place that cannot be named.
+func (l *externalLoss) add(channels ...string) {
+	for _, c := range channels {
+		if !channelIDForm.MatchString(c) {
+			l.elsewhere = true
+			continue
+		}
+		if l.channels == nil {
+			l.channels = make(map[string]struct{})
+		}
+		l.channels[c] = struct{}{}
+	}
+}
+
+func (l *externalLoss) merge(other externalLoss) {
+	l.add(other.list()...)
+	l.elsewhere = l.elsewhere || other.elsewhere
+}
+
+// list returns the channels in a stable order.
+func (l *externalLoss) list() []string {
+	out := make([]string, 0, len(l.channels))
+	for c := range l.channels {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // threadSet is a bounded set of threads, ordered by when each was last added.
 // It has its own lock so the socket's reader can consult it. The zero value is
 // an empty set.
@@ -247,6 +286,7 @@ func (b *Bridge) loadExternalsLocked() error {
 	}
 	b.externalCursor = state.ExternalCursor
 	if b.externalCursor == "" {
+		b.externalFirstRun = true
 		b.externalCursor = nowTS()
 		b.saveExternalsLocked()
 	}
@@ -310,8 +350,8 @@ func (b *Bridge) absorbExternal(m ExternalMessage) {
 				oldest = i
 			}
 		}
+		b.externalsLost.add(b.pendingExternals[oldest].Channel)
 		b.pendingExternals = append(b.pendingExternals[:oldest], b.pendingExternals[oldest+1:]...)
-		b.externalsDropped = true
 	}
 	b.notifyPendingLocked()
 }
@@ -368,6 +408,9 @@ func (b *Bridge) drainStreamExternals(externals <-chan ExternalMessage) {
 // Checking an author can mean asking Slack, so it happens without the lock and
 // the queue is left as it is meanwhile. A call cancelled there loses nothing,
 // and a message that arrives during the check waits for the next round.
+//
+// What it returns has been handed over but not recorded as delivered; see
+// confirmExternalsLocked.
 func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 	b.mu.Lock()
 	authors := make(map[string]bool)
@@ -413,17 +456,76 @@ func (b *Bridge) drainExternals(ctx context.Context) []ExternalMessage {
 	oldestFirst(msgs)
 	oldestFirst(kept)
 
-	// The withheld ones are dealt with too: a restart must not find them again.
+	// The withheld ones are finished with: a restart must not find them again.
+	// The others are not, until the agent is known to have them.
 	b.noteExternalHandledLocked(msgs[len(msgs)-1].TS)
 	for _, m := range msgs {
-		b.deliveredExternals = append(b.deliveredExternals, messageKey{m.Channel, m.TS})
+		if !authors[m.User] {
+			b.noteExternalDeliveredLocked(m)
+		}
 	}
-	if over := len(b.deliveredExternals) - maxDeliveredExternals; over > 0 {
-		b.deliveredExternals = b.deliveredExternals[over:]
-	}
+	b.handedExternals = append(b.handedExternals, kept...)
 	b.advanceExternalCursorLocked()
 	b.saveExternalsLocked()
 	return kept
+}
+
+// noteExternalDeliveredLocked remembers a message as one not to deliver again.
+// The caller must hold b.mu, and save.
+func (b *Bridge) noteExternalDeliveredLocked(m ExternalMessage) {
+	b.deliveredExternals = append(b.deliveredExternals, messageKey{m.Channel, m.TS})
+	if over := len(b.deliveredExternals) - maxDeliveredExternals; over > 0 {
+		b.deliveredExternals = b.deliveredExternals[over:]
+	}
+}
+
+// reportExternals completes a result with the external messages drained for it
+// and with what the agent has to know is missing. It is the last thing a wait
+// does, and reports false when the call has been cancelled meanwhile: nobody is
+// there to receive the result, so everything is kept for the next one.
+func (b *Bridge) reportExternals(ctx context.Context, stream Stream, external []ExternalMessage, result *WaitResult) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.externalsLost.add(streamLostExternals(stream)...)
+	if ctx.Err() != nil {
+		b.pendingExternals = append(b.handedExternals, b.pendingExternals...)
+		b.handedExternals = nil
+		return false
+	}
+
+	result.ExternalMessages = external
+	result.ExternalMessagesDropped = !b.externalsLost.empty()
+	if len(b.externalsLost.channels) > 0 {
+		result.ExternalMessagesDroppedIn = b.externalsLost.list()
+	}
+	result.ExternalMessagesWithheld = b.externalsWithheld
+	b.handedLoss.merge(b.externalsLost)
+	b.externalsLost = externalLoss{}
+	b.externalsWithheld = 0
+	return true
+}
+
+// confirmExternalsLocked records what the last result carried as delivered. The
+// caller must hold b.mu.
+//
+// Every tool call does this first. The bridge cannot see whether a result
+// reached the agent, and a process that dies while returning one would
+// otherwise leave the message recorded and never seen. Another call is the
+// evidence that it did arrive: an agent that acted on a notice had to make one.
+// A session that ends without one is given the notice again by the next, if
+// catch-up can find it, which is the lesser of the two mistakes.
+func (b *Bridge) confirmExternalsLocked() {
+	if len(b.handedExternals) == 0 && b.handedLoss.empty() {
+		return
+	}
+	for _, m := range b.handedExternals {
+		b.noteExternalDeliveredLocked(m)
+	}
+	b.handedExternals = nil
+	b.handedLoss = externalLoss{}
+	b.advanceExternalCursorLocked()
+	b.saveExternalsLocked()
 }
 
 // memberVerdict is a remembered answer to whether an author may be heard.
@@ -508,16 +610,6 @@ func (b *Bridge) rememberMember(id string, member bool) {
 	b.memberVerdicts[id] = memberVerdict{member: member, expires: time.Now().Add(memberVerdictTTL)}
 }
 
-// takeExternalsWithheld returns how many messages were withheld since the agent
-// was last told, and starts the count again.
-func (b *Bridge) takeExternalsWithheld() int {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := b.externalsWithheld
-	b.externalsWithheld = 0
-	return n
-}
-
 // noteExternalHandledLocked records that everything up to ts has been delivered,
 // is queued, or was not addressed to the bot. The caller must hold b.mu.
 func (b *Bridge) noteExternalHandledLocked(ts string) {
@@ -542,11 +634,17 @@ func (b *Bridge) settleExternalCursorLocked() {
 // gap, which catch-up has yet to find, or has found and only queued because it
 // ran inside a slack_ask. Moving past that one would lose it to a restart. The
 // same goes for a connection that lacks the scopes to look outside the home
-// channel: what is there stays unread until the app is reinstalled.
+// channel: what is there stays unread until the app is reinstalled. And it goes
+// for a result nobody is known to have received, and for a loss the agent has
+// not been told of: a restart must be able to come across either again.
 func (b *Bridge) advanceExternalCursorLocked() bool {
+	if es, ok := b.stream.(ExternalStream); ok {
+		b.externalsLost.add(es.LostExternalMessages()...)
+	}
+	unconfirmed := len(b.pendingExternals)+len(b.handedExternals) > 0 || !b.externalsLost.empty() || !b.handedLoss.empty()
 	ts := b.externalHandled
 	degraded := b.degradedGeneration != 0 && b.degradedGeneration == b.connGeneration
-	if !b.cfg.ExternalMessages || degraded || b.needCatchUp || len(b.pendingExternals) > 0 || ts == "" ||
+	if !b.cfg.ExternalMessages || degraded || b.needCatchUp || unconfirmed || ts == "" ||
 		(b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
 		return false
 	}
@@ -584,15 +682,61 @@ func (b *Bridge) recoverExternal(c candidate, channel, floor string) {
 	}
 }
 
-// takeExternalsDropped reports whether any message has been lost since the
-// agent was last told, and clears the record.
-func (b *Bridge) takeExternalsDropped(stream Stream) bool {
-	dropped := streamDroppedExternals(stream)
-
+// noteHistoryRead records how much of a channel's surface catch-up has read,
+// and reports the channel to the agent if that leaves a gap: messages newer than
+// floor that are older than the oldest one read. more is whether Slack had older
+// messages than those.
+//
+// What an earlier read covered, or reported, is not counted again, so a busy
+// channel is not reported on every reconnect for the same stretch.
+func (b *Bridge) noteHistoryRead(channel, floor, oldest, newest string, more bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	dropped = dropped || b.externalsDropped
-	b.externalsDropped = false
-	return dropped
+	if floor == "" || !b.cfg.externalChannelAllowed(channel) {
+		return
+	}
+	if read := b.externalRead[channel]; tsLess(floor, read) {
+		floor = read
+	}
+	if more && (oldest == "" || tsLess(floor, oldest)) {
+		b.externalsLost.add(channel)
+		log.Printf("catch-up did not read all of a channel; mentions there may have been missed, and the next result names it")
+	}
+	if newest != "" && tsLess(floor, newest) {
+		if b.externalRead == nil {
+			b.externalRead = make(map[string]string)
+		}
+		b.externalRead[channel] = newest
+	}
+}
+
+// noteChannelsUnread reports the channels the search for mentions had no room
+// for. scanned are the ones it read or that are read elsewhere, skipped the ones
+// it knew of and left, and more whether Slack may have others it did not list.
+func (b *Bridge) noteChannelsUnread(scanned map[string]bool, skipped []string, more bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// Before the first run there was nothing to miss.
+	if !b.cfg.ExternalMessages || b.externalFirstRun {
+		return
+	}
+	for _, c := range skipped {
+		if b.cfg.externalChannelAllowed(c) {
+			b.externalsLost.add(c)
+		}
+	}
+	if !more {
+		return
+	}
+	if b.cfg.ExternalChannels == nil {
+		b.externalsLost.elsewhere = true
+		return
+	}
+	for _, c := range b.cfg.ExternalChannels {
+		if !scanned[c] {
+			b.externalsLost.add(c)
+		}
+	}
 }
