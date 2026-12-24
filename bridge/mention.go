@@ -365,7 +365,7 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 				// mentions: what it records is how far this pass has looked.
 				newest = c.TS
 			}
-			b.recoverExternal(c, channel, externalFloor, owner, botID)
+			b.recoverExternal(c, channel, externalFloor)
 			if cursor == "" || !tsLess(cursor, c.TS) {
 				continue
 			}

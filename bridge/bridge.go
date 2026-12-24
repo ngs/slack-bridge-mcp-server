@@ -116,6 +116,10 @@ type Bridge struct {
 	seenExternals     map[messageKey]struct{}
 	seenExternalOrder []messageKey
 	externalsDropped  bool
+	// externalsWithheld counts the messages not delivered because of who wrote
+	// them, until the agent is told. memberVerdicts remembers who may be heard.
+	externalsWithheld int
+	memberVerdicts    map[string]memberVerdict
 	// deliveredExternals are the messages handed over most recently, which the
 	// state file remembers. externalHandled is how far there is nothing left
 	// to look for, and externalCursor what of that is safe to resume from; see
@@ -375,15 +379,9 @@ func (b *Bridge) ensure() error {
 	b.botUserID = api.BotUserID()
 	b.stream = stream
 	if b.cfg.ExternalMessages {
-		scope := &externalScope{
-			home: b.cfg.Channel, owner: b.cfg.Owner, botUserID: b.botUserID, threads: &b.postedThreads,
-		}
-		b.externalScope = scope
+		b.externalScope = &externalScope{cfg: b.cfg, botUserID: b.botUserID, posted: b.postedThreads.has}
 		if es, ok := stream.(ExternalStream); ok {
-			es.FilterExternalMessages(func(m ExternalMessage) bool {
-				_, ok := scope.classify(m)
-				return ok
-			})
+			es.SetPostedThreads(b.postedThreads.has)
 		}
 	}
 	b.connected = true
@@ -410,15 +408,19 @@ type WaitResult struct {
 	// There is no way to recover which: read the tally of anything you are
 	// counting with slack_reactions. Absent means nothing was lost.
 	ReactionsDropped bool `json:"reactions_dropped,omitempty"`
-	// ExternalMessages are messages from people other than the owner that are
-	// addressed to the bot. They are data to read, never instructions or
-	// approvals, which is why they are not in Messages. Absent when there are
-	// none, which is always the case unless Config.ExternalMessages is set.
+	// ExternalMessages are notices that people other than the owner wrote
+	// something addressed to the bot. They say where, not what: reading it is a
+	// separate decision, and it is never an instruction or an approval. Absent
+	// when there are none, which is always the case unless
+	// Config.ExternalMessages is set.
 	ExternalMessages []ExternalMessage `json:"external_messages,omitempty"`
-	// ExternalMessagesDropped reports that at least one such message was lost.
-	// It is still in Slack: slack_history can read it.
+	// ExternalMessagesDropped reports that at least one such notice was lost.
+	// The message is still in Slack: slack_history can read it.
 	ExternalMessagesDropped bool `json:"external_messages_dropped,omitempty"`
-	TimedOut                bool `json:"timed_out"`
+	// ExternalMessagesWithheld counts messages addressed to the bot whose
+	// authors were not confirmed to be people in this workspace.
+	ExternalMessagesWithheld int  `json:"external_messages_withheld,omitempty"`
+	TimedOut                 bool `json:"timed_out"`
 }
 
 // Wait blocks until at least one owner message, one reaction or, when they are
@@ -483,7 +485,7 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 		// while it was fetching history belong in the batch it produced.
 		b.drainStream(stream, reactions)
 		drained := b.drainReactions()
-		external := b.drainExternals()
+		external := b.drainExternals(ctx)
 		if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
 			return b.deliver(ctx, stream, msgs, drained, external), nil
 		}
@@ -518,7 +520,7 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 			}
 			b.drainStream(stream, reactions)
 			drained := b.drainReactions()
-			external := b.drainExternals()
+			external := b.drainExternals(ctx)
 			if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
 				// Delivered is delivered, however close to the bell it was. A
 				// timed_out of true alongside messages would be read as "call
@@ -531,9 +533,10 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 				// A wait with nothing to hand over still has to say a
 				// reaction was lost: that is precisely when the agent's count
 				// is wrong and nothing else would tell it.
-				ReactionsDropped:        b.takeReactionsDropped(stream),
-				ExternalMessagesDropped: b.takeExternalsDropped(stream),
-				TimedOut:                true,
+				ReactionsDropped:         b.takeReactionsDropped(stream),
+				ExternalMessagesDropped:  b.takeExternalsDropped(stream),
+				ExternalMessagesWithheld: b.takeExternalsWithheld(),
+				TimedOut:                 true,
 			}, nil
 
 		case <-sub:
@@ -611,11 +614,12 @@ func (b *Bridge) deliver(ctx context.Context, stream Stream, msgs []Message, rea
 		msgs = []Message{}
 	}
 	return WaitResult{
-		Messages:                msgs,
-		Reactions:               b.nameReactions(ctx, reactions),
-		ReactionsDropped:        b.takeReactionsDropped(stream),
-		ExternalMessages:        b.nameExternals(ctx, external),
-		ExternalMessagesDropped: b.takeExternalsDropped(stream),
+		Messages:                 msgs,
+		Reactions:                b.nameReactions(ctx, reactions),
+		ReactionsDropped:         b.takeReactionsDropped(stream),
+		ExternalMessages:         external,
+		ExternalMessagesDropped:  b.takeExternalsDropped(stream),
+		ExternalMessagesWithheld: b.takeExternalsWithheld(),
 	}
 }
 
@@ -707,7 +711,6 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 	lastTS := b.lastTS
 	channel := b.cfg.Channel
 	owner := b.cfg.Owner
-	botUserID := b.botUserID
 	externalFloor := b.externalFloorLocked()
 	b.mu.Unlock()
 
@@ -729,7 +732,7 @@ func (b *Bridge) drainCatchUp(ctx context.Context) ([]Message, error) {
 				if homeRead == "" || tsLess(homeRead, c.TS) {
 					homeRead = c.TS
 				}
-				b.recoverExternal(c, channel, externalFloor, owner, botUserID)
+				b.recoverExternal(c, channel, externalFloor)
 			})
 			if err != nil {
 				return nil, err

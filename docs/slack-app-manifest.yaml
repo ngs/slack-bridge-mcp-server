@@ -19,7 +19,8 @@ display_information:
     session running on your own machine, so you can talk to that session from
     your phone. Everything the configured owner says in the configured home
     channel is relayed; anywhere else, mentioning the app opens a conversation
-    thread. Nobody else's messages are relayed unless the operator turns that on.
+    thread. Nobody else's messages are relayed. If the operator turns it on, the
+    session is told that somebody else wrote to the app, but not what.
   background_color: "#1f2933"
 features:
   bot_user:
@@ -50,6 +51,7 @@ oauth_config:
       - reactions:read
       # users.info, which turns the user IDs in slack_history results into
       # names. Optional in practice: without it the tool falls back to IDs.
+      # Required for SLACK_BRIDGE_EXTERNAL_MESSAGES, which checks authors with it.
       - users:read
       # Required by the app_mention subscription below: Slack rejects a
       # manifest that subscribes to the event without this scope.

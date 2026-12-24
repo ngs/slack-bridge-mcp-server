@@ -16,13 +16,23 @@ func externalBridge(ctx context.Context, t *testing.T) (*Bridge, *fakeAPI, *fake
 	t.Helper()
 	b, api, stream := mentionBridge(ctx, t)
 	b.cfg.ExternalMessages = true
-	api.names = map[string]string{colleague: "Sam Okada"}
 	return b, api, stream
+}
+
+// notice is what the socket makes of a colleague's message.
+func notice(channel, ts, threadTS, text string) ExternalMessage {
+	m := ExternalMessage{
+		Trust: TrustExternal, Kind: ExternalThreadReply, TS: ts, ThreadTS: threadTS, Channel: channel, User: colleague,
+	}
+	if mentionsUser(text, testBotUser) {
+		m.Kind = ExternalMention
+	}
+	return m
 }
 
 // say puts a colleague's message on the live stream.
 func say(stream *fakeStream, channel, ts, threadTS, text string) {
-	stream.externals <- ExternalMessage{TS: ts, ThreadTS: threadTS, Channel: channel, User: colleague, Text: text}
+	stream.externals <- notice(channel, ts, threadTS, text)
 }
 
 func testContext(t *testing.T) context.Context {
@@ -32,10 +42,11 @@ func testContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func externalTexts(msgs []ExternalMessage) string {
+// externalTSs names a batch by the messages it points to.
+func externalTSs(msgs []ExternalMessage) string {
 	out := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		out = append(out, m.Text)
+		out = append(out, m.TS)
 	}
 	return strings.Join(out, "|")
 }
@@ -85,8 +96,8 @@ func TestAnExternalMentionEndsAWaitApartFromTheOwnersMessages(t *testing.T) {
 		t.Fatalf("external messages = %+v, want one", result.ExternalMessages)
 	}
 	m := result.ExternalMessages[0]
-	if m.Kind != ExternalMention || m.User != colleague || m.UserName != "Sam Okada" ||
-		m.Channel != otherChannel || m.ThreadTS != "200.000100" {
+	if m.Kind != ExternalMention || m.User != colleague || m.Trust != TrustExternal ||
+		m.Channel != otherChannel {
 		t.Errorf("external message = %+v", m)
 	}
 
@@ -127,7 +138,7 @@ func TestExternalRepliesAreDeliveredOnlyInThreadsTheBotPostedIn(t *testing.T) {
 	say(stream, otherChannel, "150.000100", "150.000100", "the parent")
 
 	result := waitOnce(ctx, t, b)
-	if got, want := externalTexts(result.ExternalMessages), "under the post|in the thread"; got != want {
+	if got, want := externalTSs(result.ExternalMessages), "200.000100|200.000200"; got != want {
 		t.Fatalf("external messages = %q, want %q", got, want)
 	}
 	for _, m := range result.ExternalMessages {
@@ -151,7 +162,7 @@ func TestPostedThreadsSurviveARestart(t *testing.T) {
 	next := New(ctx, b.cfg, &fakeConnector{api: &fakeAPI{botUserID: testBotUser}, stream: stream})
 	defer func() { _ = next.Close() }()
 	say(stream, otherChannel, "200.000100", "150.000100", "still there?")
-	if got := externalTexts(waitOnce(ctx, t, next).ExternalMessages); got != "still there?" {
+	if got := externalTSs(waitOnce(ctx, t, next).ExternalMessages); got != "200.000100" {
 		t.Errorf("external messages = %q, want the reply in the remembered thread", got)
 	}
 }
@@ -182,7 +193,7 @@ func TestAQuestionIsNotInterruptedByAnExternalMessage(t *testing.T) {
 		t.Fatalf("connecting: %v", err)
 	}
 	time.AfterFunc(20*time.Millisecond, func() {
-		b.absorbExternal(ExternalMessage{TS: "200.000200", Channel: otherChannel, User: colleague, Text: mention("and me")})
+		b.absorbExternal(notice(otherChannel, "200.000200", "", mention("and me")))
 	})
 
 	result, err := b.Ask(ctx, AskRequest{Question: "Ship?", Options: []string{"yes", "no"}, Timeout: 100 * time.Millisecond})
@@ -196,8 +207,8 @@ func TestAQuestionIsNotInterruptedByAnExternalMessage(t *testing.T) {
 	// Both are waiting for the next slack_wait, and so are replies to the
 	// question, which the bot posted.
 	say(stream, testChannel, "200.000300", "100.000950", "yes from me")
-	want := mention("me too") + "|" + mention("and me") + "|yes from me"
-	if got := externalTexts(waitOnce(ctx, t, b).ExternalMessages); got != want {
+	want := "200.000100|200.000200|200.000300"
+	if got := externalTSs(waitOnce(ctx, t, b).ExternalMessages); got != want {
 		t.Errorf("external messages = %q, want %q", got, want)
 	}
 }
@@ -208,9 +219,7 @@ func TestTheExternalQueueIsBoundedAndSaysSo(t *testing.T) {
 	waitOnce(ctx, t, b)
 
 	for i := 0; i < maxPendingExternals+1; i++ {
-		b.absorbExternal(ExternalMessage{
-			TS: fmt.Sprintf("200.%06d", i), Channel: otherChannel, User: colleague, Text: mention("x"),
-		})
+		b.absorbExternal(notice(otherChannel, fmt.Sprintf("200.%06d", i), "", mention("x")))
 	}
 	result := waitOnce(ctx, t, b)
 	if len(result.ExternalMessages) != maxPendingExternals || result.ExternalMessages[0].TS != "200.000001" {
@@ -240,7 +249,7 @@ func TestPostedThreadsAreBounded(t *testing.T) {
 	// Posting again keeps a thread; the least recently used one goes.
 	s.add(first)
 	s.add(threadKey{otherChannel, "new"})
-	if !s.has(first) || s.has(threadKey{otherChannel, "1"}) {
+	if !s.has(first.channel, first.threadTS) || s.has(otherChannel, "1") {
 		t.Error("the wrong thread was forgotten")
 	}
 	if len(s.order) != maxPostedThreads || len(s.known) != maxPostedThreads {
@@ -273,7 +282,7 @@ func TestExternalMentionsMissedWhileDownAreRecovered(t *testing.T) {
 	}
 
 	result := waitOnce(ctx, t, b)
-	if got, want := externalTexts(result.ExternalMessages), mention("home")+"|"+mention("elsewhere"); got != want {
+	if got, want := externalTSs(result.ExternalMessages), "200.000100|200.000200"; got != want {
 		t.Fatalf("external messages = %q, want %q", got, want)
 	}
 	if len(result.Messages) != 0 {
@@ -301,8 +310,8 @@ func TestTheExternalCursorWaitsForCatchUp(t *testing.T) {
 	if err := b.absorb(StreamEvent{Kind: StreamConnected}); err != nil {
 		t.Fatalf("absorb() error = %v", err)
 	}
-	b.absorbExternal(ExternalMessage{TS: "9999999999.000100", Channel: otherChannel, User: colleague, Text: mention("x")})
-	b.drainExternals()
+	b.absorbExternal(notice(otherChannel, "9999999999.000100", "", mention("x")))
+	b.drainExternals(ctx)
 	if b.externalCursor != before {
 		t.Errorf("cursor = %q before catch-up ran, want %q", b.externalCursor, before)
 	}
@@ -345,7 +354,7 @@ func TestARedeliveryAfterARestartIsRecognised(t *testing.T) {
 	defer func() { _ = next.Close() }()
 	say(stream, otherChannel, "9999999999.000200", "", mention("delivered"))
 	say(stream, otherChannel, "9999999999.000100", "", mention("late"))
-	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("late"); got != want {
+	if got, want := externalTSs(waitOnce(ctx, t, next).ExternalMessages), "9999999999.000100"; got != want {
 		t.Errorf("external messages = %q, want %q", got, want)
 	}
 }
@@ -392,7 +401,7 @@ func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
 	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
 	defer func() { _ = next.Close() }()
 	result := waitOnce(ctx, t, next)
-	if got, want := externalTexts(result.ExternalMessages), mention("missed")+"|"+mention("at home"); got != want {
+	if got, want := externalTSs(result.ExternalMessages), "200.000100|200.000200"; got != want {
 		t.Errorf("external messages = %q, want %q", got, want)
 	}
 	if len(result.Messages) != 0 {
@@ -422,9 +431,7 @@ func TestAnOverflowKeepsTheNewestWhateverTheOrder(t *testing.T) {
 	b, _, _ := externalBridge(ctx, t)
 	waitOnce(ctx, t, b)
 	for i := maxPendingExternals; i >= 0; i-- {
-		b.absorbExternal(ExternalMessage{
-			TS: fmt.Sprintf("200.%06d", i), Channel: otherChannel, User: colleague, Text: mention("x"),
-		})
+		b.absorbExternal(notice(otherChannel, fmt.Sprintf("200.%06d", i), "", mention("x")))
 	}
 	got := waitOnce(ctx, t, b)
 	if n := len(got.ExternalMessages); n != maxPendingExternals || !got.ExternalMessagesDropped ||
@@ -450,14 +457,12 @@ func TestAReplyThatBeatsTheResponseIsDelivered(t *testing.T) {
 	b := newUploadBridge(t, api)
 	b.cfg.ExternalMessages = true
 	api.reply = func() {
-		b.absorbExternal(ExternalMessage{
-			TS: "200.000100", ThreadTS: "150.000100", Channel: otherChannel, User: colleague, Text: "quick",
-		})
+		b.absorbExternal(notice(otherChannel, "200.000100", "150.000100", "quick"))
 	}
 	if _, err := b.Post(ctx, PostRequest{Text: "hello", Channel: otherChannel, ThreadTS: "150.000100"}); err != nil {
 		t.Fatalf("Post() error = %v", err)
 	}
-	if got := externalTexts(waitOnce(ctx, t, b).ExternalMessages); got != "quick" {
+	if got := externalTSs(waitOnce(ctx, t, b).ExternalMessages); got != "200.000100" {
 		t.Errorf("external messages = %q, want the reply", got)
 	}
 }
@@ -497,7 +502,7 @@ func TestMentionsUnreadForWantOfAScopeAreFoundLater(t *testing.T) {
 	}
 	api.channelHistory[testChannel] = append(api.channelHistory[testChannel],
 		candidate{Channel: testChannel, User: colleague, Text: mention("home"), TS: "200.000200"})
-	if got, want := externalTexts(waitOnce(ctx, t, b).ExternalMessages), mention("home"); got != want {
+	if got, want := externalTSs(waitOnce(ctx, t, b).ExternalMessages), "200.000200"; got != want {
 		t.Fatalf("external messages = %q, want %q", got, want)
 	}
 	if err := b.Close(); err != nil {
@@ -507,7 +512,7 @@ func TestMentionsUnreadForWantOfAScopeAreFoundLater(t *testing.T) {
 	api.joinedErr = nil
 	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
 	defer func() { _ = next.Close() }()
-	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("elsewhere"); got != want {
+	if got, want := externalTSs(waitOnce(ctx, t, next).ExternalMessages), "200.000100"; got != want {
 		t.Errorf("external messages = %q, want %q", got, want)
 	}
 }
@@ -551,10 +556,10 @@ func TestTheSocketSortsMessagesByAuthor(t *testing.T) {
 		{"a mention added by an edit", event(map[string]any{
 			"type": "app_mention", "edited": map[string]any{"user": colleague, "ts": "200.000200"},
 		}), 0, 0},
-		{"chatter the filter refuses", event(map[string]any{"text": "lunch?"}), 0, 0},
+		{"chatter", event(map[string]any{"text": "lunch?"}), 0, 0},
 	}
 
-	scope := &externalScope{home: testChannel, owner: testOwner, botUserID: testBotUser, threads: &threadSet{}}
+	scope := &externalScope{cfg: Config{Channel: testChannel, Owner: testOwner}, botUserID: testBotUser}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			stream := newTestStream(4)
@@ -567,7 +572,7 @@ func TestTheSocketSortsMessagesByAuthor(t *testing.T) {
 			stream = newTestStream(4)
 			stream.botUserID = testBotUser
 			stream.externals = make(chan ExternalMessage, 4)
-			stream.FilterExternalMessages(func(m ExternalMessage) bool { _, ok := scope.classify(m); return ok })
+			stream.externalScope = scope
 			stream.handle(func(socketmode.Request) {}, externalEnvelope(t, tt.event))
 			if len(stream.events) != tt.owner || len(stream.externals) != tt.external {
 				t.Errorf("on: owner events = %d, external = %d, want %d and %d",
@@ -580,8 +585,9 @@ func TestTheSocketSortsMessagesByAuthor(t *testing.T) {
 func TestAFullExternalSocketQueueIsReported(t *testing.T) {
 	stream := newTestStream(1)
 	stream.externals = make(chan ExternalMessage, 1)
+	stream.externalScope = &externalScope{cfg: Config{Owner: testOwner}, botUserID: testBotUser}
 	for _, ts := range []string{"200.000100", "200.000200"} {
-		stream.emitExternal(candidate{Channel: otherChannel, User: colleague, Text: "hi", TS: ts})
+		stream.emitExternal(candidate{Channel: otherChannel, User: colleague, Text: mention("hi"), TS: ts})
 	}
 	if !stream.ExternalMessagesDropped() || stream.ExternalMessagesDropped() {
 		t.Error("an overflow should be reported exactly once")
@@ -597,7 +603,7 @@ func TestAnUploadIntoAThreadIsPostingInIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Upload() error = %v", err)
 	}
-	if !b.postedThreads.has(threadKey{otherChannel, "150.000100"}) {
+	if !b.postedThreads.has(otherChannel, "150.000100") {
 		t.Error("the thread was not remembered")
 	}
 }

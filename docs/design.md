@@ -265,18 +265,35 @@ that the scan has not reached yet, and the duplicate it avoids costs nothing:
 a mention found twice is behind its thread's cursor the second time, and
 dropped.
 
-### 8. Other people's messages are opt-in, and a different type
+### 8. Other people's messages are opt-in, and reported without their text
 
-`SLACK_BRIDGE_EXTERNAL_MESSAGES=on` delivers messages from people other than the
+`SLACK_BRIDGE_EXTERNAL_MESSAGES=on` reports messages from people other than the
 owner that mention the app or reply in a thread it has posted in. It is off by
-default because it changes who can put text in front of the agent.
+default because it changes who can get the agent's attention.
 
-**A separate type and array.** `Message` is the owner speaking, and an agent acts
-on it. `ExternalMessage` is text to read. A flag on `Message` would leave every
-consumer one forgotten check away from obeying a stranger; two types and two
-arrays mean the bridge cannot put one where the other belongs. They also share
-no queue, cursor or socket channel, so a burst of them cannot displace the
-owner's messages.
+**A notice, not a message.** `ExternalMessage` holds where the message is, the
+author's user ID, why it is reported and a constant `trust: "external"`. Text,
+display names and file names are chosen by the author, so handing them over would
+let anybody in the channel put words in front of an agent with local tool access
+just by mentioning it. Cleaning them up was considered and rejected: there is no
+list of characters or phrases that makes a stranger's sentence safe for a model
+to read. Leaving them out is a property that can be tested. The text is dropped
+where the socket's event is classified, and identifiers are checked for their
+form, so no field can hold prose. An agent that needs the text asks for it with
+`slack_history`.
+
+It is a type of its own rather than a flag on `Message`, which would leave every
+consumer one forgotten check away from obeying a stranger. The two also share no
+queue, cursor or socket channel, so a burst of them cannot displace the owner's
+messages.
+
+**Only people in the workspace, and only when that is certain.** The author is
+looked up with `users.info` and compared with the workspace from `auth.test`. Guests
+pass, since the workspace invited them; Slack Connect users, bots, workflows and
+deactivated accounts do not. A failed lookup counts as a no. The lookup happens
+when a batch is handed over, off the socket's path and without the bridge's lock.
+What is withheld is counted for the agent and the operator, but does not end a
+wait, so an outsider cannot wake the session.
 
 **Filtered at the socket.** The live queue is read only while a call is
 listening, so queueing the traffic of every channel for the bridge to sort later
@@ -289,10 +306,11 @@ message.
 `app_mention` event, and catch-up can find what the socket already delivered.
 Messages are deduplicated by channel and timestamp, and the state file names the
 last 256 delivered so that a restart does not repeat one. `external_cursor` says
-where catch-up starts looking. It follows what has been delivered or read and
-found not to be for the app, and does not move while a catch-up is due or a message is still queued: a message delivered live just
-after a reconnect is newer than one missed during the gap, and moving for it would
-step over the missed one. A run with the feature off clears it.
+where catch-up starts looking. It follows what has been
+delivered, or read and found not to be for the app, and does not move while a
+catch-up is due or a message is still queued: a message delivered live just after
+a reconnect is newer than one missed during the gap, and moving for it would step
+over the missed one. A run with the feature off clears it.
 
 **Threads the app posted in** are kept in the state file, the most recent 500. A
 post on a channel's surface counts as the root of its own thread.
@@ -569,9 +587,10 @@ team's conversation into the agent's context.
 **The owner filter.** Inside those channels, only one Slack user ID is relayed,
 and that has not been relaxed by any of the above: a colleague can neither open
 a conversation by mentioning the app nor join one by replying in its thread.
-With decision 8 turned on their text does reach the agent, labelled as data in an
-array of its own. That label is guidance to a model and not an enforcement, so the
-session's tool permissions have to assume that text will be read.
+With decision 8 turned on the agent learns that they wrote something, and where,
+but not what. If it then reads the text with `slack_history`, only the model's own
+judgement separates data from instruction, so an action that matters needs an
+approval check outside the model that compares user IDs.
 That includes tapping a `slack_ask` button, which carries the clicker's user ID
 and is checked against the owner exactly as a message is — and against the
 channel the question was asked in, so a stale question elsewhere cannot be the

@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"sync/atomic"
 
 	"github.com/slack-go/slack"
@@ -77,6 +78,7 @@ func (SocketModeConnector) Connect(ctx context.Context, cfg Config) (API, Stream
 	}
 	if cfg.ExternalMessages {
 		stream.externals = make(chan ExternalMessage, liveExternalBuffer)
+		stream.externalScope = &externalScope{cfg: cfg, botUserID: auth.UserID}
 	}
 
 	go stream.consume(ctx, client)
@@ -91,7 +93,7 @@ func (SocketModeConnector) Connect(ctx context.Context, cfg Config) (API, Stream
 		}
 	}()
 
-	return &webAPI{client: api, botUserID: auth.UserID, token: cfg.BotToken}, stream, nil
+	return &webAPI{client: api, botUserID: auth.UserID, teamID: auth.TeamID, token: cfg.BotToken}, stream, nil
 }
 
 // webAPI adapts *slack.Client to the API interface.
@@ -100,6 +102,8 @@ type webAPI struct {
 	// botUserID comes from the auth.test made when the connection was opened,
 	// so recognising a mention costs no extra call.
 	botUserID string
+	// teamID is the workspace the bot is installed in, from the same call.
+	teamID string
 	// token and httpClient are for the one request slack-go does not make for
 	// us: sending a file's bytes to the upload URL Slack issued (see sendFile).
 	// A nil httpClient means http.DefaultClient.
@@ -202,6 +206,26 @@ func (w *webAPI) UserName(ctx context.Context, userID string) (string, error) {
 		}
 	}
 	return userID, nil
+}
+
+// IsWorkspaceMember reads users.info for the author of a message.
+func (w *webAPI) IsWorkspaceMember(ctx context.Context, userID string) (bool, error) {
+	user, err := w.client.GetUserInfoContext(ctx, userID)
+	if err != nil {
+		return false, apiError("users.info", err)
+	}
+	return user.ID == userID && isWorkspaceMember(user, w.teamID), nil
+}
+
+// isWorkspaceMember is the rule. Without a team ID there is nothing to compare
+// with, and nobody passes.
+func isWorkspaceMember(u *slack.User, teamID string) bool {
+	if teamID == "" || u.IsStranger || u.Deleted || u.IsBot || u.IsConnectorBot || u.IsWorkflowBot {
+		return false
+	}
+	// An organization with several workspaces gives a person one home team and
+	// lists the workspaces they belong to separately.
+	return u.TeamID == teamID || slices.Contains(u.Enterprise.Teams, teamID)
 }
 
 // toCandidate normalises a Web API message. The channel is passed in because
@@ -541,9 +565,11 @@ type socketModeStream struct {
 	// one as soon as there is room.
 	dropped atomic.Bool
 	// externals is nil unless the operator asked for other people's messages.
-	// While it is nil, no text but the owner's gets past the socket.
+	// What it carries are notices without text: no words but the owner's get
+	// past the socket either way.
 	externals        chan ExternalMessage
-	externalFilter   atomic.Pointer[func(ExternalMessage) bool]
+	externalScope    *externalScope
+	postedThreads    atomic.Pointer[func(channel, threadTS string) bool]
 	externalsDropped atomic.Bool
 }
 
@@ -560,8 +586,8 @@ func (s *socketModeStream) ReactionsDropped() bool { return s.reactionsDropped.S
 
 func (s *socketModeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
 
-func (s *socketModeStream) FilterExternalMessages(keep func(ExternalMessage) bool) {
-	s.externalFilter.Store(&keep)
+func (s *socketModeStream) SetPostedThreads(posted func(channel, threadTS string) bool) {
+	s.postedThreads.Store(&posted)
 }
 
 func (s *socketModeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
@@ -845,18 +871,19 @@ func (s *socketModeStream) emitReaction(r Reaction) {
 	}
 }
 
-// emitExternal queues a message from somebody other than the owner, if the
-// operator asked for those and it is addressed to the bot. An overflow is
-// recorded for the wait to report, as it is for reactions.
+// emitExternal queues the notice of a message from somebody other than the
+// owner, if the operator asked for those and it is addressed to the bot. An
+// overflow is recorded for the wait to report, as it is for reactions.
 func (s *socketModeStream) emitExternal(c candidate) {
 	if s.externals == nil {
 		return
 	}
-	m, ok := acceptExternal(c, "", s.owner, s.botUserID)
-	if !ok {
-		return
+	scope := *s.externalScope
+	if posted := s.postedThreads.Load(); posted != nil {
+		scope.posted = *posted
 	}
-	if keep := s.externalFilter.Load(); keep != nil && !(*keep)(m) {
+	m, ok := scope.classify(c, "")
+	if !ok {
 		return
 	}
 	select {

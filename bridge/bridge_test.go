@@ -40,9 +40,13 @@ type fakeAPI struct {
 	repliesErr      error
 	// names is what users.info resolves, and nameLookups counts the calls so a
 	// test can see the cache working.
-	names       map[string]string
-	nameErr     error
-	nameLookups int
+	names map[string]string
+	// outsiders are the users who are not people in this workspace.
+	outsiders     map[string]bool
+	memberErr     error
+	memberLookups int
+	nameErr       error
+	nameLookups   int
 	// nameDelay makes each users.info call take time, so a test can tell
 	// parallel resolution from serial.
 	nameDelay time.Duration
@@ -242,6 +246,17 @@ func (f *fakeAPI) UserName(_ context.Context, userID string) (string, error) {
 	return name, nil
 }
 
+// IsWorkspaceMember vouches for everybody but the ones a test names.
+func (f *fakeAPI) IsWorkspaceMember(ctx context.Context, userID string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.memberLookups++
+	if f.memberErr != nil {
+		return false, f.memberErr
+	}
+	return !f.outsiders[userID], ctx.Err()
+}
+
 func (f *fakeAPI) Post(_ context.Context, channel, threadTS, text string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -369,8 +384,8 @@ type fakeStream struct {
 	reactions    chan Reaction
 	// reactionsDropped stands in for a queue that overflowed.
 	reactionsDropped atomic.Bool
-	// externals is where a test puts other people's messages, unfiltered: the
-	// bridge judges them again when it absorbs them.
+	// externals is where a test puts notices of other people's messages. The
+	// bridge applies its rules to them again when it absorbs them.
 	externals        chan ExternalMessage
 	externalsDropped atomic.Bool
 }
@@ -394,7 +409,7 @@ func (s *fakeStream) ReactionsDropped() bool { return s.reactionsDropped.Swap(fa
 
 func (s *fakeStream) ExternalMessages() <-chan ExternalMessage { return s.externals }
 
-func (s *fakeStream) FilterExternalMessages(func(ExternalMessage) bool) {}
+func (s *fakeStream) SetPostedThreads(func(channel, threadTS string) bool) {}
 
 func (s *fakeStream) ExternalMessagesDropped() bool { return s.externalsDropped.Swap(false) }
 
