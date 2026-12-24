@@ -3,9 +3,13 @@ package bridge
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"testing"
+
+	"github.com/slack-go/slack"
 )
 
 // seedExternal gives the bridge a past: it has run before, up to ts.
@@ -106,6 +110,47 @@ func TestACancelledDeliveryIsKept(t *testing.T) {
 	}
 	if state, err := b.store.Load(); err != nil || len(state.DeliveredExternals) != 0 {
 		t.Errorf("delivered = %+v %v, want nothing recorded yet", state.DeliveredExternals, err)
+	}
+}
+
+// What a cancelled call puts back must not wait for something else to happen
+// before a call that is already blocked delivers it.
+func TestAKeptDeliveryWakesAnotherWait(t *testing.T) {
+	ctx := testContext(t)
+	b, _, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	b.absorbExternal(notice(otherChannel, "200.000100", "", mention("hi")))
+	external := b.drainExternals(ctx)
+
+	sub := b.subscribePending()
+	defer b.unsubscribePending(sub)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	b.reportExternals(cancelled, stream, external, &WaitResult{})
+	select {
+	case <-sub:
+	default:
+		t.Error("nobody was told that the message is back in the queue")
+	}
+}
+
+// A short page is not the end of the list.
+func TestJoinedChannelsReadsPastAShortPage(t *testing.T) {
+	pages := map[string]string{
+		"":   `{"ok":true,"channels":[{"id":"C1"}],"response_metadata":{"next_cursor":"p2"}}`,
+		"p2": `{"ok":true,"channels":[],"response_metadata":{"next_cursor":"p3"}}`,
+		"p3": `{"ok":true,"channels":[{"id":"C2"},{"id":"C3"}],"response_metadata":{"next_cursor":"p4"}}`,
+		"p4": `{"ok":true,"channels":[{"id":"C4"}]}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(pages[r.FormValue("cursor")]))
+	}))
+	defer srv.Close()
+	w := &webAPI{client: slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))}
+	for limit, want := range map[int][]string{3: {"C1", "C2", "C3"}, 10: {"C1", "C2", "C3", "C4"}} {
+		if got, err := w.JoinedChannels(context.Background(), limit); err != nil || !slices.Equal(got, want) {
+			t.Errorf("JoinedChannels(%d) = %v, %v, want %v", limit, got, err, want)
+		}
 	}
 }
 

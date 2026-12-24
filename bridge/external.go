@@ -491,7 +491,11 @@ func (b *Bridge) reportExternals(ctx context.Context, stream Stream, external []
 	b.externalsInFlight -= len(external)
 	b.externalsLost.add(streamLostExternals(stream)...)
 	if ctx.Err() != nil {
-		b.pendingExternals = append(b.pendingExternals, external...)
+		if len(external) > 0 {
+			b.pendingExternals = append(b.pendingExternals, external...)
+			// Another wait may be blocked, and can deliver them now.
+			b.notifyPendingLocked()
+		}
 		return false
 	}
 	b.handedExternals = append(b.handedExternals, external...)

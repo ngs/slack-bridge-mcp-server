@@ -390,7 +390,7 @@ func (b *Bridge) scanForMentions(ctx context.Context, api API, owner string) ([]
 			}
 			found = append(found, msg)
 		}
-		b.noteHistoryRead(channel, externalFloor, pageOldest, pageNewest, page.HasMore)
+		b.noteHistoryRead(channel, externalFloor, pageOldest, pageNewest, page.HasMore || page.NextCursor != "")
 	}
 	b.noteChannelsUnread(read, skipped, len(channels) >= maxScannedChannels+2)
 

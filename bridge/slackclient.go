@@ -114,28 +114,36 @@ type webAPI struct {
 
 func (w *webAPI) BotUserID() string { return w.botUserID }
 
-// JoinedChannels lists the conversations the bot is a member of, one page of
+// JoinedChannels lists the conversations the bot is a member of, up to limit of
 // them. Public and private alike, since the owner can add the app to either,
 // and archived ones left out: nobody is going to mention the bot in there.
 //
-// One page is the whole story here on purpose. This feeds a best-effort scan
+// The limit is the whole story here on purpose. This feeds a best-effort scan
 // for mentions the session slept through, and paging through a workspace with
 // a thousand channels to find one would cost far more than the scan is worth.
+// Slack may return a short page with more to come, though, so pages are read
+// until the limit is reached: fewer than that means there are no others.
 func (w *webAPI) JoinedChannels(ctx context.Context, limit int) ([]string, error) {
-	channels, _, err := w.client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
-		Types:           []string{"public_channel", "private_channel"},
-		ExcludeArchived: true,
-		Limit:           limit,
-	})
-	if err != nil {
-		return nil, apiError("users.conversations", err)
+	ids := make([]string, 0, limit)
+	cursor := ""
+	for {
+		channels, next, err := w.client.GetConversationsForUserContext(ctx, &slack.GetConversationsForUserParameters{
+			Types:           []string{"public_channel", "private_channel"},
+			ExcludeArchived: true,
+			Cursor:          cursor,
+			Limit:           limit - len(ids),
+		})
+		if err != nil {
+			return nil, apiError("users.conversations", err)
+		}
+		for _, c := range channels {
+			ids = append(ids, c.ID)
+		}
+		if next == "" || next == cursor || len(ids) >= limit {
+			return ids, nil
+		}
+		cursor = next
 	}
-
-	ids := make([]string, 0, len(channels))
-	for _, c := range channels {
-		ids = append(ids, c.ID)
-	}
-	return ids, nil
 }
 
 func (w *webAPI) History(ctx context.Context, req HistoryRequest) (HistoryPage, error) {
