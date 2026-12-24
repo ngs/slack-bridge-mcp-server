@@ -457,25 +457,55 @@ func (b *Bridge) confirmMembers(ctx context.Context, authors map[string]bool) {
 
 	checkCtx, cancel := context.WithTimeout(ctx, memberCheckTimeout)
 	defer cancel()
-	for _, id := range unknown {
-		member, err := checker.IsWorkspaceMember(checkCtx, id)
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("could not check who wrote a message addressed to the bot; this needs the users:read scope: %s",
-					logSafe(err.Error(), maxLoggedError))
-			}
-			// One failure is usually all of them, as in resolveNames.
-			return
-		}
-		authors[id] = member
 
-		b.mu.Lock()
-		if b.memberVerdicts == nil || len(b.memberVerdicts) >= maxMemberVerdicts {
-			b.memberVerdicts = make(map[string]memberVerdict)
+	// A few at a time, and none after the first failure, for the reasons
+	// resolveNames gives.
+	var (
+		mu     sync.Mutex
+		failed bool
+		wg     sync.WaitGroup
+		slots  = make(chan struct{}, maxParallelNameLookups)
+	)
+	for _, id := range unknown {
+		slots <- struct{}{}
+		mu.Lock()
+		stop := failed
+		mu.Unlock()
+		if stop {
+			break
 		}
-		b.memberVerdicts[id] = memberVerdict{member: member, expires: now.Add(memberVerdictTTL)}
-		b.mu.Unlock()
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+
+			member, err := checker.IsWorkspaceMember(checkCtx, id)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if !failed && ctx.Err() == nil {
+					log.Printf("could not check who wrote a message addressed to the bot; this needs the users:read scope: %s",
+						logSafe(err.Error(), maxLoggedError))
+				}
+				failed = true
+				return
+			}
+			authors[id] = member
+			b.rememberMember(id, member)
+		}()
 	}
+	wg.Wait()
+}
+
+// rememberMember keeps an answer for memberVerdictTTL.
+func (b *Bridge) rememberMember(id string, member bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.memberVerdicts == nil || len(b.memberVerdicts) >= maxMemberVerdicts {
+		b.memberVerdicts = make(map[string]memberVerdict)
+	}
+	b.memberVerdicts[id] = memberVerdict{member: member, expires: time.Now().Add(memberVerdictTTL)}
 }
 
 // takeExternalsWithheld returns how many messages were withheld since the agent

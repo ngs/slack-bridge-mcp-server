@@ -425,7 +425,8 @@ type WaitResult struct {
 
 // Wait blocks until at least one owner message, one reaction or, when they are
 // enabled, one external message is available, or the timeout expires. Any kind
-// on its own ends it, and a wait that has several hands them all over.
+// on its own ends it. Messages and reactions go back together; external messages
+// come by themselves, from the next call when the others are ready first.
 //
 // The first call connects and runs catch-up, so a backlog that accumulated
 // while the session was down comes back immediately as an array rather than
@@ -485,9 +486,14 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 		// while it was fetching history belong in the batch it produced.
 		b.drainStream(stream, reactions)
 		drained := b.drainReactions()
-		external := b.drainExternals(ctx)
-		if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
-			return b.deliver(ctx, stream, msgs, drained, external), nil
+		if len(msgs) > 0 || len(drained) > 0 {
+			// Checking who wrote the external messages can take a while, and
+			// this batch has already been taken off the queue. It goes now, and
+			// they are what the next call finds waiting.
+			return b.deliver(ctx, stream, msgs, drained, nil), nil
+		}
+		if external := b.drainExternals(ctx); len(external) > 0 {
+			return b.deliver(ctx, stream, nil, nil, external), nil
 		}
 
 		// A pending question owns the click channel. Reading it here as well
@@ -520,7 +526,10 @@ func (b *Bridge) Wait(ctx context.Context, timeout time.Duration) (WaitResult, e
 			}
 			b.drainStream(stream, reactions)
 			drained := b.drainReactions()
-			external := b.drainExternals(ctx)
+			var external []ExternalMessage
+			if len(msgs) == 0 && len(drained) == 0 {
+				external = b.drainExternals(ctx)
+			}
 			if len(msgs) > 0 || len(drained) > 0 || len(external) > 0 {
 				// Delivered is delivered, however close to the bell it was. A
 				// timed_out of true alongside messages would be read as "call

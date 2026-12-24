@@ -297,6 +297,8 @@ list is a channel ID, nothing is reported.
 The rest of the rules:
 
 - They get no 👀 receipt and do not start the progress indicator.
+- Your messages and reactions never wait for the check on an author. When both
+  are ready, the next `slack_wait` returns the reports.
 - `slack_ask` is not interrupted by one and does not return it. The next
   `slack_wait` does. Only you can answer a question.
 - The app remembers the last 500 threads it posted in, across restarts. Threads

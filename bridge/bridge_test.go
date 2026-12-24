@@ -45,8 +45,10 @@ type fakeAPI struct {
 	outsiders     map[string]bool
 	memberErr     error
 	memberLookups int
-	nameErr       error
-	nameLookups   int
+	// memberDelay makes each check take time.
+	memberDelay time.Duration
+	nameErr     error
+	nameLookups int
 	// nameDelay makes each users.info call take time, so a test can tell
 	// parallel resolution from serial.
 	nameDelay time.Duration
@@ -248,6 +250,14 @@ func (f *fakeAPI) UserName(_ context.Context, userID string) (string, error) {
 
 // IsWorkspaceMember vouches for everybody but the ones a test names.
 func (f *fakeAPI) IsWorkspaceMember(ctx context.Context, userID string) (bool, error) {
+	f.mu.Lock()
+	delay := f.memberDelay
+	f.mu.Unlock()
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.memberLookups++

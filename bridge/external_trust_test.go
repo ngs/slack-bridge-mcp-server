@@ -277,6 +277,44 @@ func (c bareConnector) Connect(context.Context, Config) (API, Stream, error) {
 	return c.api, c.stream, nil
 }
 
+// A crowd is checked several at a time, so that the slowness of one lookup does
+// not add up to a missed deadline for all of them.
+func TestAuthorsAreCheckedInParallel(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	api.memberDelay = 50 * time.Millisecond
+	const people = 40
+	for i := range people {
+		m := notice(otherChannel, fmt.Sprintf("200.%06d", i), "", mention("hi"))
+		m.User = fmt.Sprintf("U0PERSON%d", i)
+		b.absorbExternal(m)
+	}
+	start := time.Now()
+	if got := len(b.drainExternals(ctx)); got != people {
+		t.Errorf("%d delivered, want %d", got, people)
+	}
+	if took := time.Since(start); took > people*api.memberDelay/2 {
+		t.Errorf("took %s, which is one at a time", took)
+	}
+}
+
+func TestTheOwnerDoesNotWaitForTheCheck(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := externalBridge(ctx, t)
+	waitOnce(ctx, t, b)
+	say(stream, otherChannel, "200.000100", "", mention("hi"))
+	send(stream, testChannel, "200.000200", "", "from the owner")
+
+	result := waitOnce(ctx, t, b)
+	if len(result.Messages) != 1 || len(result.ExternalMessages) != 0 || api.memberLookups != 0 {
+		t.Errorf("Wait() = %+v after %d lookups, want the owner's message at once", result, api.memberLookups)
+	}
+	if got := externalTSs(waitOnce(ctx, t, b).ExternalMessages); got != "200.000100" {
+		t.Errorf("external messages = %q, want the report from the next call", got)
+	}
+}
+
 func TestACancelledCheckLosesNothing(t *testing.T) {
 	ctx := testContext(t)
 	b, _, _ := externalBridge(ctx, t)
