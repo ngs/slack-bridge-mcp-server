@@ -51,6 +51,9 @@ const (
 	// delivered once. Duplicates are routine rather than exceptional: Slack
 	// sends a mention as both a message and an app_mention event.
 	externalDedupWindow = 1024
+	// maxDeliveredExternals is how many delivered messages the state file names,
+	// so that a restart does not deliver one again. It covers a full batch.
+	maxDeliveredExternals = maxPendingExternals
 	// maxPostedThreads bounds the threads remembered as ones the bot has posted
 	// in. The least recently posted in is forgotten first, after which a reply
 	// there needs a mention to be delivered.
@@ -59,6 +62,13 @@ const (
 
 // slackbotUser is Slack's own bot, whose messages do not always carry a bot_id.
 const slackbotUser = "USLACKBOT"
+
+// messageKey identifies one message: a timestamp is unique only within its
+// channel.
+type messageKey struct {
+	channel string
+	ts      string
+}
 
 // acceptExternal is accept for everybody but the owner: a person wrote it, it
 // is new text rather than an edit or a join, and it says something. Whether it
@@ -168,33 +178,54 @@ func (s *threadSet) list() []threadKey {
 	return append([]threadKey(nil), s.order...)
 }
 
-// loadExternalsLocked restores the threads the bot has posted in and how far
-// other people's messages have been delivered. The caller must hold b.mu.
+// loadExternalsLocked restores the threads the bot has posted in and what has
+// been delivered of other people's messages. The caller must hold b.mu.
 //
 // The first run with the feature on starts the cursor at this moment: turning
-// it on should not deliver mentions from before anybody asked for them.
+// it on should not deliver mentions from before anybody asked for them. A run
+// with it off forgets the cursor, so that turning it back on is a first run too.
 func (b *Bridge) loadExternalsLocked() error {
-	if !b.cfg.ExternalMessages {
-		return nil
-	}
-
-	posted, cursor, err := b.store.Externals()
+	state, err := b.store.Load()
 	if err != nil {
 		return err
 	}
-	for _, t := range posted {
+	if !b.cfg.ExternalMessages {
+		if state.ExternalCursor == "" {
+			return nil
+		}
+		if err := b.store.SetExternals("", nil); err != nil {
+			log.Printf("could not clear the external message cursor: %v", err)
+		}
+		return nil
+	}
+
+	for _, t := range state.PostedThreads {
 		if t.Channel != "" && t.ThreadTS != "" {
 			b.postedThreads.add(threadKey{t.Channel, t.ThreadTS})
 		}
 	}
-	if cursor == "" {
-		cursor = nowTS()
-		if err := b.store.SetExternalCursor(cursor); err != nil {
-			log.Printf("could not persist the external message cursor: %v", err)
-		}
+	for _, m := range state.DeliveredExternals {
+		key := messageKey{m.Channel, m.TS}
+		b.deliveredExternals = append(b.deliveredExternals, key)
+		b.seenExternalLocked(key)
 	}
-	b.externalCursor = cursor
+	b.externalCursor = state.ExternalCursor
+	if b.externalCursor == "" {
+		b.externalCursor = nowTS()
+		b.saveExternalsLocked()
+	}
 	return nil
+}
+
+// saveExternalsLocked persists the cursor and what was delivered most recently.
+// The caller must hold b.mu.
+func (b *Bridge) saveExternalsLocked() {
+	if b.store == nil {
+		return
+	}
+	if err := b.store.SetExternals(b.externalCursor, b.deliveredExternals); err != nil {
+		log.Printf("could not persist what was delivered of other people's messages: %v", err)
+	}
 }
 
 // notePosted remembers the thread a post belongs to, so replies to it are
@@ -232,7 +263,7 @@ func (b *Bridge) absorbExternal(m ExternalMessage) {
 		return
 	}
 	m, ok := b.externalScope.classify(m)
-	if !ok || b.seenExternalLocked(m) {
+	if !ok || b.seenExternalLocked(messageKey{m.Channel, m.TS}) {
 		return
 	}
 	if len(b.pendingExternals) >= maxPendingExternals {
@@ -246,13 +277,12 @@ func (b *Bridge) absorbExternal(m ExternalMessage) {
 
 // seenExternalLocked reports whether this message has been queued before, and
 // records it if not. The caller must hold b.mu.
-func (b *Bridge) seenExternalLocked(m ExternalMessage) bool {
-	key := threadKey{m.Channel, m.TS}
+func (b *Bridge) seenExternalLocked(key messageKey) bool {
 	if _, ok := b.seenExternals[key]; ok {
 		return true
 	}
 	if b.seenExternals == nil {
-		b.seenExternals = make(map[threadKey]struct{})
+		b.seenExternals = make(map[messageKey]struct{})
 	}
 	b.seenExternals[key] = struct{}{}
 	b.seenExternalOrder = append(b.seenExternalOrder, key)
@@ -306,42 +336,50 @@ func (b *Bridge) drainExternals() []ExternalMessage {
 	if newest := msgs[len(msgs)-1].TS; b.externalDelivered == "" || tsLess(b.externalDelivered, newest) {
 		b.externalDelivered = newest
 	}
-	b.settleExternalCursorLocked()
+	for _, m := range msgs {
+		b.deliveredExternals = append(b.deliveredExternals, messageKey{m.Channel, m.TS})
+	}
+	if over := len(b.deliveredExternals) - maxDeliveredExternals; over > 0 {
+		b.deliveredExternals = b.deliveredExternals[over:]
+	}
+	b.advanceExternalCursorLocked()
+	b.saveExternalsLocked()
 	return msgs
 }
 
-// settleExternalCursorLocked moves the cursor up to what has been delivered,
-// unless a catch-up is due. The caller must hold b.mu.
-//
-// A message delivered live just after a reconnect can be newer than one missed
-// during the gap. Moving the cursor for it before catch-up has looked would
-// step over the missed one, so the move waits.
+// settleExternalCursorLocked persists a cursor move that had to wait for catch-up to
+// finish. The caller must hold b.mu.
 func (b *Bridge) settleExternalCursorLocked() {
+	if b.advanceExternalCursorLocked() {
+		b.saveExternalsLocked()
+	}
+}
+
+// advanceExternalCursorLocked moves the cursor up to what has been delivered,
+// and reports whether it moved. The caller must hold b.mu.
+//
+// It stays put while anything older may still be undelivered. A message
+// delivered live just after a reconnect can be newer than one missed during the
+// gap, which catch-up has yet to find, or has found and only queued because it
+// ran inside a slack_ask. Moving past that one would lose it to a restart.
+func (b *Bridge) advanceExternalCursorLocked() bool {
 	ts := b.externalDelivered
-	if b.needCatchUp || ts == "" || (b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
-		return
+	if b.needCatchUp || len(b.pendingExternals) > 0 || ts == "" ||
+		(b.externalCursor != "" && !tsLess(b.externalCursor, ts)) {
+		return false
 	}
 	b.externalCursor = ts
-	if b.store == nil {
-		return
-	}
-	if err := b.store.SetExternalCursor(ts); err != nil {
-		log.Printf("could not persist the external message cursor: %v", err)
-	}
+	return true
 }
 
 // externalFloorLocked is the point after which a message found in history is
 // news, or "" when the feature is off. The caller must hold b.mu.
 //
-// The mention cursor counts as well as the feature's own: it keeps moving while
-// the feature is off, so turning it back on does not dig up what was said in
-// between.
+// It follows deliveries alone. The mention cursor says how far the scan has
+// looked, which is further than what has been handed over.
 func (b *Bridge) externalFloorLocked() string {
 	if !b.cfg.ExternalMessages {
 		return ""
-	}
-	if b.externalCursor == "" || (b.mentionCursor != "" && tsLess(b.externalCursor, b.mentionCursor)) {
-		return b.mentionCursor
 	}
 	return b.externalCursor
 }

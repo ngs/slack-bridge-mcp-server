@@ -49,10 +49,18 @@ type State struct {
 	// it answers — "what have I not looked at yet?" — is about time.
 	MentionCursor string `json:"mention_cursor,omitempty"`
 	// PostedThreads are the threads the bot has posted in, least recent first,
-	// and ExternalCursor how far other people's messages have been delivered.
-	// Both are written only when Config.ExternalMessages is set.
-	PostedThreads  []PostedThread `json:"posted_threads,omitempty"`
-	ExternalCursor string         `json:"external_cursor,omitempty"`
+	// ExternalCursor how far other people's messages have been delivered, and
+	// DeliveredExternals the ones delivered most recently, oldest first. They are
+	// recorded only while Config.ExternalMessages is set.
+	PostedThreads      []PostedThread     `json:"posted_threads,omitempty"`
+	ExternalCursor     string             `json:"external_cursor,omitempty"`
+	DeliveredExternals []DeliveredMessage `json:"delivered_externals,omitempty"`
+}
+
+// DeliveredMessage identifies one message already handed to a caller.
+type DeliveredMessage struct {
+	Channel string `json:"channel"`
+	TS      string `json:"ts"`
 }
 
 // PostedThread identifies one thread the bot has posted in.
@@ -240,16 +248,6 @@ func (s *Store) SetMentionCursor(ts string) error {
 	return s.saveLocked(state)
 }
 
-// Externals returns what is remembered for other people's messages: the threads
-// the bot has posted in, and the cursor.
-func (s *Store) Externals() ([]PostedThread, string, error) {
-	state, err := s.Load()
-	if err != nil {
-		return nil, "", err
-	}
-	return state.PostedThreads, state.ExternalCursor, nil
-}
-
 // SetPostedThreads replaces the threads the bot has posted in.
 func (s *Store) SetPostedThreads(threads []threadKey) error {
 	s.mu.Lock()
@@ -266,8 +264,9 @@ func (s *Store) SetPostedThreads(threads []threadKey) error {
 	return s.saveLocked(state)
 }
 
-// SetExternalCursor moves the external message cursor forward, never back.
-func (s *Store) SetExternalCursor(ts string) error {
+// SetExternals replaces the external message cursor and the messages delivered
+// most recently. An empty cursor clears both.
+func (s *Store) SetExternals(cursor string, delivered []messageKey) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -275,10 +274,11 @@ func (s *Store) SetExternalCursor(ts string) error {
 	if err != nil {
 		return err
 	}
-	if state.ExternalCursor != "" && !tsLess(state.ExternalCursor, ts) {
-		return nil
+	state.ExternalCursor = cursor
+	state.DeliveredExternals = make([]DeliveredMessage, 0, len(delivered))
+	for _, m := range delivered {
+		state.DeliveredExternals = append(state.DeliveredExternals, DeliveredMessage{Channel: m.channel, TS: m.ts})
 	}
-	state.ExternalCursor = ts
 	return s.saveLocked(state)
 }
 

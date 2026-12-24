@@ -287,10 +287,12 @@ message.
 
 **Delivered once.** Slack sends a mention as both a `message` and an
 `app_mention` event, and catch-up can find what the socket already delivered.
-Messages are deduplicated by channel and timestamp in memory, and
-`external_cursor` in the state file covers a restart. The cursor does not move
-while a catch-up is due: a message delivered live just after a reconnect is newer
-than one missed during the gap, and moving for it would step over the missed one.
+Messages are deduplicated by channel and timestamp, and the state file names the
+last 256 delivered so that a restart does not repeat one. `external_cursor` says
+where catch-up starts looking. It follows deliveries only, and does not move while
+a catch-up is due or a message is still queued: a message delivered live just
+after a reconnect is newer than one missed during the gap, and moving for it would
+step over the missed one. A run with the feature off clears it.
 
 **Threads the app posted in** are kept in the state file, the most recent 500. A
 post on a channel's surface counts as the root of its own thread.

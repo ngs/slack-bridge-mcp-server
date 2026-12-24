@@ -110,7 +110,8 @@ State lives in `~/.config/slack-bridge/` (honouring `XDG_CONFIG_HOME`):
   the home channel, `threads` the conversations open elsewhere and how far each
   has been read, and `mention_cursor` how far the search for missed mentions has
   looked. With `SLACK_BRIDGE_EXTERNAL_MESSAGES=on` it also holds
-  `posted_threads`, the threads the app has posted in, and `external_cursor`. A
+  `posted_threads`, the threads the app has posted in, and `external_cursor` and
+  `delivered_externals`, what has been delivered of other people's messages. A
   file written by an older version loads unchanged.
 - `bridge.lock` — an exclusive lock taken by the first tool call that connects
   to Slack, whichever that is. A second concurrent bridge fails immediately
@@ -305,7 +306,7 @@ yours last reached the session, and elsewhere in the newest hundred messages of
 up to twenty channels. It does not recover replies in threads, mentions inside
 threads included, or anything beyond those limits, and it does not report that
 it missed them. Read the thread with `slack_history` when that matters. Mentions
-from before the setting was first turned on are never delivered.
+from before the setting was turned on, or from while it was off, are not delivered.
 
 ## Reading the channel
 

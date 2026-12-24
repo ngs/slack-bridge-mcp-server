@@ -113,13 +113,16 @@ type Bridge struct {
 	externalScope     *externalScope
 	postedThreads     threadSet
 	pendingExternals  []ExternalMessage
-	seenExternals     map[threadKey]struct{}
-	seenExternalOrder []threadKey
+	seenExternals     map[messageKey]struct{}
+	seenExternalOrder []messageKey
 	externalsDropped  bool
-	// externalDelivered is the newest message handed over, and externalCursor
-	// what of that is safe to resume from; see settleExternalCursorLocked.
-	externalDelivered string
-	externalCursor    string
+	// deliveredExternals are the messages handed over most recently, which the
+	// state file remembers. externalDelivered is the newest of them, and
+	// externalCursor what of that is safe to resume from; see
+	// advanceExternalCursorLocked.
+	deliveredExternals []messageKey
+	externalDelivered  string
+	externalCursor     string
 	// botUserID is this app's own user ID, which is what a mention looks like
 	// in message text. It is learned when the connection opens.
 	botUserID string

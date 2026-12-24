@@ -54,9 +54,9 @@ func TestExternalMessagesAreNotDeliveredByDefault(t *testing.T) {
 	if !result.TimedOut || len(result.ExternalMessages) != 0 {
 		t.Fatalf("Wait() = %+v, want nothing with the feature off", result)
 	}
-	posted, cursor, err := b.store.Externals()
-	if err != nil || len(posted) != 0 || cursor != "" {
-		t.Errorf("state = %v %q %v, want nothing recorded with the feature off", posted, cursor, err)
+	state, err := b.store.Load()
+	if err != nil || len(state.PostedThreads) != 0 || state.ExternalCursor != "" {
+		t.Errorf("state = %+v %v, want nothing recorded with the feature off", state, err)
 	}
 }
 
@@ -254,7 +254,7 @@ func TestExternalMentionsMissedWhileDownAreRecovered(t *testing.T) {
 	ctx := testContext(t)
 	b, api, _ := externalBridge(ctx, t)
 	store := NewStore(b.cfg.StateDir)
-	if err := store.SetExternalCursor("150.000000"); err != nil {
+	if err := store.SetExternals("150.000000", nil); err != nil {
 		t.Fatalf("seeding the cursor: %v", err)
 	}
 	if err := store.SetMentionCursor("150.000000"); err != nil {
@@ -324,6 +324,83 @@ func TestTurningExternalMessagesOnDoesNotReplay(t *testing.T) {
 	}
 	if result := waitOnce(ctx, t, b); len(result.ExternalMessages) != 0 {
 		t.Errorf("external messages = %+v, want none from before the feature was on", result.ExternalMessages)
+	}
+}
+
+// A message Slack sends again to the next session is recognised, and an older
+// one it never got through is not mistaken for it.
+func TestARedeliveryAfterARestartIsRecognised(t *testing.T) {
+	ctx := testContext(t)
+	b, api, stream := externalBridge(ctx, t)
+	say(stream, otherChannel, "9999999999.000200", "", mention("delivered"))
+	if got := waitOnce(ctx, t, b).ExternalMessages; len(got) != 1 {
+		t.Fatalf("external messages = %+v, want one", got)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	stream = newFakeStream()
+	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: stream})
+	defer func() { _ = next.Close() }()
+	say(stream, otherChannel, "9999999999.000200", "", mention("delivered"))
+	say(stream, otherChannel, "9999999999.000100", "", mention("late"))
+	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("late"); got != want {
+		t.Errorf("external messages = %q, want %q", got, want)
+	}
+}
+
+// slack_ask runs catch-up but does not hand these over. A session that ends
+// before the next slack_wait must leave them to be found again.
+func TestAMentionRecoveredDuringAQuestionSurvivesARestart(t *testing.T) {
+	ctx := testContext(t)
+	b, api, _ := externalBridge(ctx, t)
+	api.questionTS = "100.000950"
+	store := NewStore(b.cfg.StateDir)
+	if err := store.SetExternals("150.000000", nil); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	if err := store.SetMentionCursor("150.000000"); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	api.joined = []string{otherChannel}
+	api.channelHistory[otherChannel] = []candidate{
+		{Channel: otherChannel, User: colleague, Text: mention("missed"), TS: "200.000100"},
+	}
+
+	if _, err := b.Ask(ctx, AskRequest{Question: "Ship?", Options: []string{"yes", "no"}, Timeout: 20 * time.Millisecond}); err != nil {
+		t.Fatalf("Ask() error = %v", err)
+	}
+	b.mu.Lock()
+	queued := len(b.pendingExternals)
+	// As if something newer had been delivered while catch-up was still due.
+	b.externalDelivered = "300.000100"
+	b.settleExternalCursorLocked()
+	b.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("%d messages queued by the question's catch-up, want 1", queued)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+
+	next := New(ctx, b.cfg, &fakeConnector{api: api, stream: newFakeStream()})
+	defer func() { _ = next.Close() }()
+	if got, want := externalTexts(waitOnce(ctx, t, next).ExternalMessages), mention("missed"); got != want {
+		t.Errorf("external messages = %q, want %q", got, want)
+	}
+}
+
+func TestTurningExternalMessagesOffForgetsTheCursor(t *testing.T) {
+	ctx := testContext(t)
+	b, _, _ := mentionBridge(ctx, t)
+	store := NewStore(b.cfg.StateDir)
+	if err := store.SetExternals("150.000000", []messageKey{{otherChannel, "150.000000"}}); err != nil {
+		t.Fatalf("seeding the cursor: %v", err)
+	}
+	waitOnce(ctx, t, b)
+	if state, err := store.Load(); err != nil || state.ExternalCursor != "" || len(state.DeliveredExternals) != 0 {
+		t.Errorf("state = %+v %v, want the cursor gone so turning it back on replays nothing", state, err)
 	}
 }
 
